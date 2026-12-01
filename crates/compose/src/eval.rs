@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 use texturecraft_core::{
-    AnisotropicKuwahara, BakedMap, Bevel, BevelSmooth, BlendMode, BlockScales, Channel, ChannelFormat, ChannelKind, ColorMatch, CompareSource, ContentsOffset,
-    CurvatureDetail, CurvatureMode, Effect, EffectKind, FLAT_CURVATURE, Fill, Filter, Filtering, Generator, GeneratorGlobal, GeneratorKind,
+    AnisotropicKuwahara, BakedMap, Bevel, BevelSmooth, BlendMode, BlockScales, Blur3d, Channel, ChannelFormat, ChannelKind, ColorMatch, CompareSource,
+    ContentsOffset, CurvatureDetail, CurvatureMode, Effect, EffectKind, FLAT_CURVATURE, Fill, Filter, Filtering, Generator, GeneratorGlobal, GeneratorKind,
     GrayscaleConversionParameters, HeightMask, HeightToNormal, HeightToNormalMethod, HighpassSpace, ImageInput, KindControls, Layer, LayerId, LayerKind, Mask,
     MaskBackground, MaskOutline, Mirror, NormalFormat, PreparedColorMatch, PreparedGradient, Project, Projection, RepeatMode, Sampling, SectionParameters,
     ShapeCrop, Source, SourceColorMode, SourceSlopeBlur, SourceWarp, StylizedShading, TargetColorMode, TextureSet, TileGrid, TileTransform, WarpSourceMode,
@@ -26,6 +26,7 @@ use texturecraft_texel::{TILE, TILE_AREA, TileImage, from_u16, noise, to_u16, to
 
 use crate::ProjectorDepthCache;
 use crate::below::{Band, BelowCache, Level, StackKey};
+use crate::blur_3d::blur_3d;
 use crate::curvature_sizes::{CurvatureSizes, LEVEL_RADII};
 use crate::dripping_rust;
 use crate::effect_histogram::EffectHistogram;
@@ -493,6 +494,8 @@ enum Op {
     HeightToNormal(HeightToNormal),
     /// Colors moved from a source color to a target color; the source the whole set's mean in Source Color Mode Average (see [`color_match`])
     ColorMatch(ColorMatch),
+    /// World-space 3D Gaussian blur over covered surface neighbours, continuous across UV seams (see [`blur_3d`])
+    Blur3d(Blur3d),
 }
 
 /// The last neighbourhood filter of an effect stack (see [`neighbourhood_filters`])
@@ -521,6 +524,11 @@ fn neighbourhood_filters(effects: &[Effect], res: u32, channel: Option<Channel>)
         .filter(move |(_, effect)| channel.is_none_or(|channel| effect.blend_of(Some(channel)).mode != BlendMode::Disable))
         .filter_map(move |(index, effect)| match &effect.kind {
             EffectKind::Filter(Filter::Blur { radius, .. }) if *radius > 0.0 => Some((index, texels(*radius), Op::Blur(None))),
+            EffectKind::Filter(Filter::Blur3d(blur))
+                if blur.clamped_radius() > 0.0 && channel.is_none_or(|channel| channel.kind() != ChannelKind::NormalMap) =>
+            {
+                Some((index, WHOLE_SET, Op::Blur3d(*blur)))
+            }
             EffectKind::Filter(Filter::Sharpen { amount }) => {
                 Some((index, (SHARPEN_RADIUS * res as f32 / FILTER_SIZE_RESOLUTION).max(MIN_SHARPEN_RADIUS), Op::Blur(Some(*amount))))
             }
@@ -828,6 +836,7 @@ fn gather(
                     kuwahara_texel(&kuwahara, (x, y), (radius, comps), &mut acc, (&sample, &input));
                 }
                 Op::ColorMatch(_)
+                | Op::Blur3d(_)
                 | Op::Blur(_)
                 | Op::HighPass { .. }
                 | Op::Bevel
@@ -1561,10 +1570,17 @@ fn field(
 
     let mut previous: Option<(usize, Field)> = None;
     let mut anchor_stages = Vec::new();
-    for (((&filter, &margin), &wrap), &own_wrap) in filters.iter().zip(&margins).zip(&wrapping).zip(&own_wraps) {
+    for (stage_index, (((&filter, &margin), &wrap), &own_wrap)) in filters.iter().zip(&margins).zip(&wrapping).zip(&own_wraps).enumerate() {
         let region = region_around(inp, tiles, reader_margin.saturating_add(margin), reader_wrap || wrap)?;
+        let output_region = if inp.whole_set_output {
+            region
+        } else {
+            let next_margin = margins.get(stage_index + 1).copied().unwrap_or(0);
+            let next_wrap = wrapping.get(stage_index + 1).copied().unwrap_or(false);
+            region_around(inp, tiles, reader_margin.saturating_add(next_margin), reader_wrap || next_wrap)?
+        };
         let start = previous.as_ref().map(|(index, field)| (*index, field));
-        let filtered = filter_region(inp, channels, below, (id, place), job, effects, filter, own_wrap, region, start)?;
+        let filtered = filter_region(inp, channels, below, (id, place), job, effects, filter, own_wrap, (region, output_region), start)?;
 
         // Preserve only stages with anchors before the next filter overwrites their value
         if let Some((previous_index, previous_field)) = previous.take() {
@@ -1682,6 +1698,9 @@ fn is_box_blur(op: Op) -> bool {
     matches!(op, Op::Blur(_) | Op::HighPass { .. } | Op::Bevel | Op::Glow(_) | Op::PreBlur | Op::Halo | Op::Shadow { .. } | Op::Outline(_) | Op::Distance)
 }
 
+/// Tile-aligned texel rectangle `(x0, y0, width, height)`
+type Region = (u32, u32, u32, u32);
+
 /// The stack up to and including neighbourhood filter `filter` over texel `region`, continued from `start` (the filter below's field) when given; `wrap` when the filter reads past the set's edges from the far side
 #[allow(clippy::too_many_arguments)]
 fn filter_region(
@@ -1693,7 +1712,7 @@ fn filter_region(
     effects: &[Effect],
     (index, radius, op): (usize, f32, Op),
     wrap: bool,
-    (region_x, region_y, width, height): (u32, u32, u32, u32),
+    ((region_x, region_y, width, height), output_region): (Region, Region),
     start: Option<(usize, &Field)>,
 ) -> Option<Field> {
     let channel = match job {
@@ -1714,6 +1733,9 @@ fn filter_region(
 
     // Color Match moves colors only; other channels pass
     let opacity = if matches!(op, Op::ColorMatch(_)) && channel.map(Channel::kind) != Some(ChannelKind::Color) { 0.0 } else { opacity };
+
+    // 3D Blur skips tangent-space normal maps because their tangent frames turn across UV seams
+    let opacity = if matches!(op, Op::Blur3d(_)) && channel.map(Channel::kind) == Some(ChannelKind::NormalMap) { 0.0 } else { opacity };
     let (radius_texels, reach) = filter_extent(radius, op, inputs);
 
     // Generator stages keep their ramp beside the mask stack below
@@ -1854,6 +1876,21 @@ fn filter_region(
 
         unpremultiply(&mut stack_values, components);
         return Some(Field { x0: region_x, y0: region_y, w: width, h: height, comps: components, data: stack_values, anchor_stages: Vec::new() });
+    }
+
+    // 3D Blur operates in world space, independent of UV tile scale, reading the whole atlas and gathering output_region
+    if let Op::Blur3d(blur) = op {
+        let mut blurred = blur_3d(inputs, inputs.field_identity(), blur, &stack_values, components, output_region, opacity);
+        unpremultiply(&mut blurred, components);
+        return Some(Field {
+            x0: output_region.0,
+            y0: output_region.1,
+            w: output_region.2,
+            h: output_region.3,
+            comps: components,
+            data: blurred,
+            anchor_stages: Vec::new(),
+        });
     }
 
     // High pass centers on the channel's middle value (0 for signed channels like height)
@@ -4658,6 +4695,8 @@ fn composite_evaluation_tiles(inp: &mut EvaluationInputs, out: &mut Composite, t
     let retain_fields = below.is_some() && inp.preview.is_none() && has_neighbourhood(inp, &set.stack);
     let key = if retain_fields { StackKey::new(inp.project, inp.pixels, inp.baked, inp.images, inp.ts, &set.stack).map(Arc::new) } else { None };
     let size = (inp.gbuf.width, inp.gbuf.height);
+    let has_ahead = below.as_deref().is_some_and(|cache| !cache.ahead.is_empty());
+    inp.whole_set_output = blocks.len() > 1 || has_ahead;
 
     // Release fields when a stroke or stack change disables retention
     if key.is_none()
@@ -4666,40 +4705,69 @@ fn composite_evaluation_tiles(inp: &mut EvaluationInputs, out: &mut Composite, t
         cache.held = None;
     }
 
+    let mut batch_whole: Option<(bool, Arc<Fields>)> = None;
     for (block_index, block) in &blocks {
         let uncached = |tile: &(u32, u32)| below.as_deref().zip(split.as_deref()).is_none_or(|(cache, _)| cache.tile(*tile).is_none());
         let fresh: Vec<(u32, u32)> = block.iter().copied().filter(uncached).collect();
         let held = below.as_deref().and_then(|cache| cache.held.as_ref()).filter(|held| {
             key.as_ref().is_some_and(|key| **key == *held.key)
                 && held.size == size
-                && fresh.iter().all(|tile| held.stack_tiles.contains(tile))
-                && block.iter().all(|tile| held.hot_tiles.contains(tile))
+                && (held.stack_whole_set || fresh.iter().all(|tile| held.stack_tiles.contains(tile)))
+                && (held.hot_whole_set || block.iter().all(|tile| held.hot_tiles.contains(tile)))
         });
+        let reused_batch = if held.is_none() {
+            batch_whole.as_ref().filter(|(stack_whole, _)| *stack_whole || fresh.is_empty()).map(|(_, fields)| fields.clone())
+        } else {
+            None
+        };
         let ahead: Vec<(u32, u32)> = match (&key, below.as_deref()) {
-            (Some(_), Some(cache)) if held.is_none() => {
+            (Some(_), Some(cache)) if held.is_none() && reused_batch.is_none() => {
                 cache.ahead.iter().copied().filter(|tile| (tile.1 / BLOCK, tile.0 / BLOCK) == *block_index && !block.contains(tile)).collect()
             }
             _ => Vec::new(),
         };
-        let fields: Arc<Fields> = match (held, &key) {
-            (Some(held), _) => held.fields.clone(),
-            (None, Some(key)) if !ahead.is_empty() => {
+        let fields: Arc<Fields> = match (held, reused_batch, &key) {
+            (Some(held), _, _) => held.fields.clone(),
+            (None, Some(fields), _) => fields,
+            (None, None, Some(key)) if !ahead.is_empty() => {
                 // Filter the current and following tiles as one run
                 let planned_tiles: Vec<(u32, u32)> = block.iter().chain(&ahead).copied().collect();
                 let uncached_planned_tiles: Vec<(u32, u32)> = planned_tiles.iter().copied().filter(uncached).collect();
                 let fields = Arc::new(block_fields(inp, &channels, &set.stack, split.as_deref(), &uncached_planned_tiles, &planned_tiles));
+                let all_whole = fields_cover_set(&fields, size);
+                let stack_whole_set = all_whole && (hot.is_none() || !uncached_planned_tiles.is_empty());
                 let hot_tiles: std::collections::BTreeSet<(u32, u32)> = planned_tiles.iter().copied().collect();
                 let stack_tiles = if hot.is_some() && uncached_planned_tiles.len() < planned_tiles.len() {
                     uncached_planned_tiles.into_iter().collect()
                 } else {
                     hot_tiles.clone()
                 };
+                if all_whole {
+                    batch_whole = Some((stack_whole_set, fields.clone()));
+                }
                 if let Some(cache) = below.as_deref_mut() {
-                    cache.held = Some(HeldFields { key: key.clone(), size, stack_tiles, hot_tiles, fields: fields.clone() });
+                    cache.held =
+                        Some(HeldFields { key: key.clone(), size, stack_tiles, hot_tiles, stack_whole_set, hot_whole_set: all_whole, fields: fields.clone() });
                 }
                 fields
             }
-            _ => Arc::new(block_fields(inp, &channels, &set.stack, split.as_deref(), &fresh, block)),
+            _ => {
+                let fields = Arc::new(block_fields(inp, &channels, &set.stack, split.as_deref(), &fresh, block));
+                let all_whole = fields_cover_set(&fields, size);
+                if all_whole {
+                    let stack_whole_set = hot.is_none() || !fresh.is_empty();
+                    batch_whole = Some((stack_whole_set, fields.clone()));
+                    if let (Some(key), Some(cache)) = (&key, below.as_deref_mut())
+                        && (blocks.len() > 1 || has_ahead)
+                    {
+                        let hot_tiles: std::collections::BTreeSet<(u32, u32)> = block.iter().copied().collect();
+                        let stack_tiles = if hot.is_some() && fresh.len() < block.len() { fresh.iter().copied().collect() } else { hot_tiles.clone() };
+                        cache.held =
+                            Some(HeldFields { key: key.clone(), size, stack_tiles, hot_tiles, stack_whole_set, hot_whole_set: true, fields: fields.clone() });
+                    }
+                }
+                fields
+            }
         };
 
         let quota = match below.as_deref() {
@@ -4724,6 +4792,20 @@ fn composite_evaluation_tiles(inp: &mut EvaluationInputs, out: &mut Composite, t
     if let Some(cache) = below.filter(|cache| cache.ahead.is_empty()) {
         cache.held = None;
     }
+}
+
+/// Whether `field` and every anchor stage it retains span the entire texture set
+fn field_covers_set(field: &Field, size: (u32, u32)) -> bool {
+    field.x0 == 0
+        && field.y0 == 0
+        && field.w == size.0
+        && field.h == size.1
+        && field.anchor_stages.iter().all(|(_, stage)| stage.x0 == 0 && stage.y0 == 0 && stage.w == size.0 && stage.h == size.1)
+}
+
+/// Whether `fields` holds at least one field and every field covers the entire texture set
+fn fields_cover_set(fields: &Fields, size: (u32, u32)) -> bool {
+    !fields.is_empty() && fields.values().all(|field| field_covers_set(field, size))
 }
 
 /// Whether a visible layer in this draw needs the diffuse environment before parallel tile planning.

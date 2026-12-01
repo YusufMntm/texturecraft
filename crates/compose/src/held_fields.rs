@@ -14,6 +14,10 @@ pub(crate) struct HeldFields {
     pub stack_tiles: BTreeSet<(u32, u32)>,
     /// The tiles the hot layer's fields hold (the same tiles when the stack was not split).
     pub hot_tiles: BTreeSet<(u32, u32)>,
+    /// Whether every stack layer's held fields already cover the whole texture set
+    pub stack_whole_set: bool,
+    /// Whether the hot layer's held fields already cover the whole texture set
+    pub hot_whole_set: bool,
     pub fields: Arc<Fields>,
 }
 
