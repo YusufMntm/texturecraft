@@ -103,7 +103,7 @@ pub(crate) fn blur_3d(
         let pixel_start = texel as usize * comps;
         let Some(pixel) = stack_values.get(pixel_start..pixel_start + comps) else { continue };
 
-        let coord = cell_coord(pos, surface.origin, inv_cell);
+        let coord = cell_coord(pos, inv_cell);
         let (cell_id, inserted) = table.get_or_insert(coord, cells.len() as u32);
         if inserted {
             cells.push(BlurCell::EMPTY);
@@ -336,8 +336,8 @@ fn copy_region(stack_values: &[f32], comps: usize, (atlas_w, atlas_h): (u32, u32
 }
 
 #[inline]
-fn cell_coord(pos: [f32; 3], origin: [f32; 3], inv_cell: f32) -> [i32; 3] {
-    [((pos[0] - origin[0]) * inv_cell).floor() as i32, ((pos[1] - origin[1]) * inv_cell).floor() as i32, ((pos[2] - origin[2]) * inv_cell).floor() as i32]
+fn cell_coord(pos: [f32; 3], inv_cell: f32) -> [i32; 3] {
+    [(pos[0] * inv_cell).floor() as i32, (pos[1] * inv_cell).floor() as i32, (pos[2] * inv_cell).floor() as i32]
 }
 
 /// Conservative integer cell offsets that can hold any point strictly within `subdivisions` cells of a cell
@@ -553,6 +553,85 @@ mod tests {
                     subset.value(Channel::BaseColor, x, y),
                     whole.value(Channel::BaseColor, x, y),
                     "tile subset must match whole-set composite at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn blur_3d_matches_when_mesh_is_far_from_origin() {
+        let res = 128;
+        let blur = Filter::Blur3d(Blur3d { radius: 0.15, quality: 0.5 });
+        let shift = Vec3::new(1_000_000.0, 500_000.0, -250_000.0);
+
+        let origin_mesh = seam_plane();
+        let shifted_positions: Vec<Vec3> = origin_mesh.positions.iter().map(|&p| p + shift).collect();
+        let shifted_mesh = Mesh::from_parts(shifted_positions, None, origin_mesh.uvs.clone(), origin_mesh.indices.clone(), "shifted").unwrap();
+
+        let origin_setup = mask_setup(origin_mesh, res, Some(blur.clone()));
+        let shifted_setup = mask_setup(shifted_mesh, res, Some(blur));
+        let out_origin = composite_setup(&origin_setup, &all_tiles(res, res));
+        let out_shifted = composite_setup(&shifted_setup, &all_tiles(res, res));
+
+        let mut max_diff = 0.0f32;
+        for y in 0..res {
+            for x in 0..res {
+                let a = out_origin.value(Channel::BaseColor, x, y)[0];
+                let b = out_shifted.value(Channel::BaseColor, x, y)[0];
+                max_diff = max_diff.max((a - b).abs());
+            }
+        }
+        assert!(max_diff < 1e-4, "far-from-origin mesh must match untranslated mesh (max_diff={max_diff})");
+    }
+
+    #[test]
+    fn blur_3d_subset_through_anchor_matches_whole_set() {
+        let res = 256;
+        let mesh = seam_plane();
+        let gbuf = UvGBuffer::new(&mesh, 0, res, res);
+        let mut project = Project::new("anchor_blur3d", "");
+        project.texture_sets.push(TextureSet::new("Seam", 0, res));
+
+        // Lower paint layer -> 2D Blur -> Anchor point
+        let lower_id = project.alloc_id();
+        let mut lower = Layer::new(lower_id, "Lower", LayerKind::Paint, &[Channel::BaseColor]);
+        let blur_2d_id = project.alloc_id();
+        lower.content_effects.push(Effect::new(blur_2d_id, EffectKind::Filter(Filter::Blur { radius: 128.0, wrap: false })));
+        let anchor_id = project.alloc_id();
+        lower.content_effects.push(Effect::new(anchor_id, EffectKind::Anchor));
+        project.insert_layer(0, lower, None, false).unwrap();
+
+        // Paint white on the far side of the right island (tile tx = 3) and black near the seam and on the left island
+        let mut pixels = PixelStore::default();
+        let mut base = TileImage::new(res, res, 4);
+        let white = [to_u16(1.0), to_u16(1.0), to_u16(1.0), to_u16(1.0)];
+        let black = [to_u16(0.0), to_u16(0.0), to_u16(0.0), to_u16(1.0)];
+        for y in 0..res {
+            for x in 0..res {
+                base.set(x, y, if x >= 204 { &white } else { &black });
+            }
+        }
+        pixels.layers.insert((lower_id, Channel::BaseColor), base);
+
+        // Upper fill reading that anchor -> 3D Blur
+        let upper_id = project.alloc_id();
+        let mut fill = Fill::default();
+        fill.sources.insert(Channel::BaseColor, Source::Anchor { anchor: anchor_id, channel: Channel::BaseColor, ramp: Vec::new() });
+        let mut upper = Layer::new(upper_id, "Upper", LayerKind::Fill(fill), &[Channel::BaseColor]);
+        let blur_3d_id = project.alloc_id();
+        upper.content_effects.push(Effect::new(blur_3d_id, EffectKind::Filter(Filter::Blur3d(Blur3d { radius: 0.15, quality: 0.5 }))));
+        project.insert_layer(0, upper, None, false).unwrap();
+
+        let setup = SeamSetup { mesh, gbuf, project, pixels, baked: BakedMaps::default(), images: ImageStore::default(), res };
+        let whole = composite_setup(&setup, &all_tiles(res, res));
+        let subset = composite_setup(&setup, &[(0, 0)]);
+
+        for y in 0..64 {
+            for x in 0..64 {
+                assert_eq!(
+                    subset.value(Channel::BaseColor, x, y),
+                    whole.value(Channel::BaseColor, x, y),
+                    "tile subset through anchor must match whole-set composite at ({x}, {y})"
                 );
             }
         }

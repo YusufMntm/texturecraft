@@ -3,7 +3,7 @@
 /// Compact 32-byte area-weighted sums accumulated for all covered texels hashing to one 3D grid cell
 #[derive(Clone, Copy)]
 pub(crate) struct BlurCell {
-    /// Area-weighted sum of world positions during splat, then the cell centroid after finalisation
+    /// Area-weighted sum of origin-relative positions during splat, then the cell centroid after finalisation
     pub(crate) pos: [f32; 3],
     /// Sum of covered texel area weights in this cell
     pub(crate) area_sum: f32,

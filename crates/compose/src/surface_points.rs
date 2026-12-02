@@ -20,14 +20,12 @@ type BandPoints = (Vec<u32>, Vec<[f32; 3]>, Vec<f32>, f64);
 pub(crate) struct SurfacePoints {
     /// Flat atlas index (`y * width + x`) of each covered texel
     pub(crate) texels: Vec<u32>,
-    /// World-space 3D position at each covered texel center
+    /// 3D position relative to the mesh bounds minimum corner at each covered texel center
     pub(crate) positions: Vec<[f32; 3]>,
     /// Approximate 3D surface area per covered texel (triangle 3D area / triangle covered texel count)
     pub(crate) areas: Vec<f32>,
     /// Mean world-space spacing between adjacent covered texels (`sqrt(total_area / count)`)
     pub(crate) texel_spacing: f32,
-    /// Minimum corner of the mesh bounds, subtracted before grid hashing to keep cell coordinates small
-    pub(crate) origin: [f32; 3],
 }
 
 impl SurfacePoints {
@@ -36,9 +34,11 @@ impl SurfacePoints {
         let gbuf = inputs.gbuf;
         let mesh = inputs.mesh;
         let (width, height) = (gbuf.width, gbuf.height);
-        let origin = inputs.bounds.0.to_array();
+
+        // Subtract the bounds minimum before interpolating so meshes far from the origin keep f32 precision
+        let origin = inputs.bounds.0;
         if width == 0 || height == 0 {
-            return SurfacePoints { texels: Vec::new(), positions: Vec::new(), areas: Vec::new(), texel_spacing: 0.0, origin };
+            return SurfacePoints { texels: Vec::new(), positions: Vec::new(), areas: Vec::new(), texel_spacing: 0.0 };
         }
 
         // Count covered texels per triangle so mixed-resolution UDIM tiles weight by 3D surface area
@@ -95,7 +95,7 @@ impl SurfacePoints {
                             continue;
                         };
                         let b0 = 1.0 - b1 - b2;
-                        let position = pa * b0 + pb * b1 + pc * b2;
+                        let position = (pa - origin) * b0 + (pb - origin) * b1 + (pc - origin) * b2;
                         if !position.is_finite() {
                             continue;
                         }
@@ -124,7 +124,7 @@ impl SurfacePoints {
         }
 
         let texel_spacing = if total_texels > 0 && total_area.is_finite() && total_area > 0.0 { (total_area / total_texels as f64).sqrt() as f32 } else { 0.0 };
-        SurfacePoints { texels, positions, areas, texel_spacing, origin }
+        SurfacePoints { texels, positions, areas, texel_spacing }
     }
 
     /// Approximate heap memory held by this table, in bytes

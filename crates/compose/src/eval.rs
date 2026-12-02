@@ -2426,24 +2426,44 @@ fn fields_of(inp: &EvaluationInputs, channels: &[Channel], (list, around): (&[La
     let field_mask =
         |id, place: DrawPlacement| layer_mask(inp.project, id).filter(|mask| mask.enabled || (place.instance == 0 && inp.sampled_disabled_mask == Some(id)));
 
-    // Walk backwards to find the region each Compare needs below its position in the stack
+    // Walk backwards to find the region stack and anchor readers need below their position in the stack
     let mut below_margin = (0u32, false);
+    let widen = |margin: &mut (u32, bool), effects: &[Effect], range: std::ops::Range<usize>| {
+        for (index, radius, op) in neighbourhood_filters(effects, inp.tile_res(), None).filter(|(index, _, _)| range.contains(index)) {
+            let reach = filter_extent(radius, op, inp).1;
+            margin.0 = margin.0.saturating_add(reach.div_ceil(TILE));
+            margin.1 |= wraps(effects, index);
+        }
+    };
     let margins: Vec<_> = order
         .iter()
         .rev()
         .map(|&(id, place)| {
             let mask_margin = below_margin;
-            let effects = field_mask(id, place).map(|mask| mask.effects.as_slice()).unwrap_or_default();
-            let first_reader = effects.iter().filter(|effect| effect.visible).position(|effect| effect.kind.reads_stack());
-            if let Some(first_reader) = first_reader {
-                for (index, radius, op) in neighbourhood_filters(effects, inp.tile_res(), None).filter(|(index, _, _)| *index > first_reader) {
-                    let reach = filter_extent(radius, op, inp).1;
-                    below_margin.0 = below_margin.0.saturating_add(reach.div_ceil(TILE));
-                    below_margin.1 |= wraps(effects, index);
+            let mask_effects = field_mask(id, place).map(|mask| mask.effects.as_slice()).unwrap_or_default();
+            let first_compare = mask_effects.iter().filter(|effect| effect.visible).position(|effect| effect.kind.reads_stack());
+            if let Some(first_compare) = first_compare {
+                widen(&mut below_margin, mask_effects, first_compare + 1..usize::MAX);
+            }
+
+            let content_margin = below_margin;
+            if let Some(first_anchor) = mask_effects.iter().filter(|effect| effect.visible).position(|effect| effect.reads(None)) {
+                widen(&mut below_margin, mask_effects, first_anchor..first_compare.map_or(usize::MAX, |compare| compare + 1));
+            }
+
+            if let Some(layer) = inp.project.content_layer(id).filter(|layer| !layer.is_group()) {
+                let fill_reads_anchor = matches!(&layer.kind, LayerKind::Fill(fill) if fill.sources.values().any(|source| source.reads_anchor(None)));
+                let first_reader = if fill_reads_anchor {
+                    Some(0)
+                } else {
+                    layer.content_effects.iter().filter(|effect| effect.visible).position(|effect| effect.reads(None) || lights_material(&effect.kind))
+                };
+                if let Some(from) = first_reader {
+                    widen(&mut below_margin, &layer.content_effects, from..usize::MAX);
                 }
             }
 
-            (mask_margin, below_margin)
+            (mask_margin, content_margin)
         })
         .collect();
 
