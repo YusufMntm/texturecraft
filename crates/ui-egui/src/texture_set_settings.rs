@@ -254,7 +254,9 @@ fn channel_row(
         if editing {
             let field_right = if show_format { name_right } else { (gear.left() - FORMAT_GAP).max(rect.left()) };
             let field = Rect::from_min_max(pos2(rect.left() - EDIT_TEXT_X, rect.top() + EDIT_FIELD_INSET), pos2(field_right, rect.bottom() - EDIT_FIELD_INSET));
-            if let Some(submitted) = channel_edit_field(ui, edit, field, name_id, channel) {
+            // A × click resolved in the same frame as the editor's focus loss keeps the removal
+            let submitted = channel_edit_field(ui, edit, field, name_id, channel).filter(|_| !matches!(action, Some(ChannelRowAction::Remove)));
+            if let Some(submitted) = submitted {
                 let trimmed = submitted.trim();
                 if trimmed.is_empty() {
                     if set.custom_channel_name(channel).is_some() {
@@ -275,6 +277,9 @@ fn channel_row(
             if channel.is_user() {
                 let name_hit = Rect::from_min_max(pos2(rect.left(), rect.top()), pos2(name_right, rect.bottom()));
                 let response = ui.interact(name_hit, name_id, Sense::click());
+                if response.clicked() {
+                    response.request_focus();
+                }
                 let response = if name_elided { response.on_hover_text(name) } else { response };
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListItem, ui.is_enabled(), name));
                 ui.ctx().accesskit_node_builder(response.id, |node| {
