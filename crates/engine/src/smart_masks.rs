@@ -253,11 +253,12 @@ impl Session {
             let size = s.doc.project.texture_set(ts)?.size();
 
             // An image whose name the project already uses for other bytes comes in under a new name
+            let before = s.doc.clone();
             let mut renames = BTreeMap::new();
             for (name, bytes) in &resources {
                 let mut taken = name.clone();
                 let mut number = 2;
-                while s.doc.resources.get(&taken).is_some_and(|have| have != bytes) {
+                while s.doc.resources.get(&taken).is_some_and(|have| have != bytes) || s.baked_images.contains_key(&taken) {
                     let (stem, ext) = name.rsplit_once('.').map_or((name.as_str(), String::new()), |(stem, ext)| (stem, format!(".{ext}")));
                     taken = format!("{stem}_{number}{ext}");
                     number += 1;
@@ -267,6 +268,7 @@ impl Session {
                     renames.insert(name.clone(), taken);
                 }
             }
+            crate::baked_image_entry::retarget_baked_map_references(&before, &mut s.doc);
             let mut new = copy_mask(&src, &mask, &mut s.doc, size)?;
             for source in new.effects.iter_mut().flat_map(|effect| sources_mut(&mut effect.kind)) {
                 if let Source::Image { name, .. } = source

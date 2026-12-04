@@ -19,6 +19,8 @@ pub(crate) struct BakedImageEntry {
     pub bytes: usize,
     /// Weak pointer to the baked buffer so unchanged maps keep their [`ImageRes`]
     pub source: Weak<Vec<f32>>,
+    /// Weak pointer to the decoded [`ImageRes`] so stale baked entries do not evict user imports
+    pub image: Weak<ImageRes>,
 }
 
 /// Whether `(texture_set, map)` already comes from an imported image resource file
@@ -71,9 +73,33 @@ pub(crate) fn baked_map_names(doc: &Document) -> Vec<(String, usize, BakedMap)> 
     names
 }
 
-/// The resource name `(texture_set, map)` gets in `doc`, if any
-pub(crate) fn baked_map_name_in(doc: &Document, texture_set: usize, map: BakedMap) -> Option<String> {
-    baked_map_names(doc).into_iter().find_map(|(name, set, baked_map)| (set == texture_set && baked_map == map).then_some(name))
+/// Generated baked-map resource names that changed between `previous` and `current` for the same `(texture_set, map)`
+pub(crate) fn baked_map_renames(previous: &Document, current: &Document) -> BTreeMap<String, String> {
+    let previous_names = baked_map_names(previous);
+    if previous_names.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let current_by_slot: BTreeMap<(usize, BakedMap), String> =
+        baked_map_names(current).into_iter().map(|(name, texture_set, map)| ((texture_set, map), name)).collect();
+
+    previous_names
+        .into_iter()
+        .filter_map(|(old_name, texture_set, map)| {
+            let new_name = current_by_slot.get(&(texture_set, map))?;
+            (new_name != &old_name).then(|| (old_name, new_name.clone()))
+        })
+        .collect()
+}
+
+/// Retarget every project reference whose baked-map resource name changed between `previous` and `current`
+pub(crate) fn retarget_baked_map_references(previous: &Document, current: &mut Document) {
+    let renames = baked_map_renames(previous, current);
+    if renames.is_empty() {
+        return;
+    }
+
+    crate::resource_cmds::rename_references_with(&mut current.project, |name| renames.get(name).map(String::as_str));
 }
 
 /// Expand a baked 1- or 3-component float map into a decoded [`ImageRes`]
@@ -138,16 +164,17 @@ impl Session {
 
             if let Some(previous) = self.baked_images.get(&name)
                 && same_baked_buffer(previous, baked.resolution, height, data)
-                && self.images.contains_key(&name)
+                && previous.image.upgrade().is_some_and(|existing| self.images.get(&name).is_some_and(|current| Arc::ptr_eq(current, &existing)))
             {
                 next_entries.insert(name, previous.clone());
                 continue;
             }
 
-            // Reuse the decoded buffer when a texture set rename moved the same baked map under a new name
-            let moved_image = self.baked_images.iter().find_map(|(old_name, previous)| {
-                same_baked_buffer(previous, baked.resolution, height, data).then(|| self.images.get(old_name).cloned()).flatten()
-            });
+            // Reuse the decoded buffer when a texture set rename or collision change moved the same baked map under a new name
+            let moved_image = self
+                .baked_images
+                .values()
+                .find_map(|previous| same_baked_buffer(previous, baked.resolution, height, data).then(|| previous.image.upgrade()).flatten());
             let image = match moved_image {
                 Some(existing) => Some(existing),
                 None => baked_map_to_image(baked.resolution, height, map.components(), data),
@@ -173,17 +200,20 @@ impl Session {
                     height,
                     bytes: data.len().saturating_mul(std::mem::size_of::<f32>()),
                     source: Arc::downgrade(data),
+                    image: Arc::downgrade(&image),
                 },
             );
             next_images.push((name, image));
         }
 
-        // Drop stale baked entries without removing user resources stored in `doc.resources`
-        for old_name in self.baked_images.keys() {
+        // Drop stale baked entries without removing decoded user resources already stored under `old_name`
+        for (old_name, old_entry) in &self.baked_images {
             if !next_entries.contains_key(old_name) {
                 removed_or_replaced = true;
                 changed.insert(old_name.clone());
-                if !self.doc.resources.contains_key(old_name) {
+                let still_baked_image =
+                    old_entry.image.upgrade().is_some_and(|baked_image| self.images.get(old_name).is_some_and(|current| Arc::ptr_eq(current, &baked_image)));
+                if !self.doc.resources.contains_key(old_name) || still_baked_image {
                     self.images.remove(old_name);
                 }
             }
@@ -197,30 +227,35 @@ impl Session {
         (removed_or_replaced, added, changed)
     }
 
-    /// Point tool image selections at the renamed baked map resource after a texture set rename or its undo/redo
+    /// Point tool image selections at renamed baked maps and renamed imported resources in one non-cascading pass
     pub(crate) fn follow_renamed_baked_resources(&mut self, other: &Document) {
-        let names: Vec<String> = self.tool_images_mut().map(|name| name.clone()).collect();
-        let missing: Vec<String> = names.into_iter().filter(|name| !self.doc.resources.contains_key(name) && !self.baked_images.contains_key(name)).collect();
-        if missing.is_empty() {
+        let current_names: Vec<String> = self.tool_images_mut().map(|name| name.clone()).collect();
+        if current_names.is_empty() {
             return;
         }
 
-        let previous_names = baked_map_names(other);
-        let mut renames = Vec::new();
-        for name in missing {
-            let Some((_, texture_set, map)) = previous_names.iter().find(|(old_name, _, _)| *old_name == name) else { continue };
-            let Some(previous_data) = other.baked.get(texture_set).and_then(|baked| baked.maps.get(map)) else { continue };
-            let Some(current_data) = self.doc.baked.get(texture_set).and_then(|baked| baked.maps.get(map)) else { continue };
-            if Arc::ptr_eq(previous_data, current_data)
-                && let Some(new_name) = self.baked_map_resource_name(*texture_set, *map)
-            {
-                renames.push((name, new_name.to_owned()));
-            }
-        }
+        let baked_renames = baked_map_renames(other, &self.doc);
+        let next_names: Vec<Option<String>> = current_names
+            .iter()
+            .map(|name| {
+                // Baked map names and imported resource names are disjoint in `other`
+                if let Some(new_name) = baked_renames.get(name.as_str()) {
+                    return Some(new_name.clone());
+                }
 
-        for (old_name, new_name) in renames {
-            for tool_image in self.tool_images_mut().filter(|tool_image| **tool_image == old_name) {
-                tool_image.clone_from(&new_name);
+                if !self.doc.resources.contains_key(name.as_str())
+                    && let Some(bytes) = other.resources.get(name.as_str())
+                {
+                    return self.doc.resources.iter().find(|(_, here)| Arc::ptr_eq(here, bytes)).map(|(here, _)| here.clone());
+                }
+
+                None
+            })
+            .collect();
+
+        for (tool_image, next_name) in self.tool_images_mut().zip(next_names) {
+            if let Some(next_name) = next_name {
+                *tool_image = next_name;
             }
         }
     }

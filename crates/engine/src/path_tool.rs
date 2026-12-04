@@ -480,15 +480,15 @@ pub(crate) fn path_images(kind: &EffectKind) -> Vec<String> {
 }
 
 /// Points the stored paths of `kind` that paint with image resource `from` (as mask image or brush alpha) at `to`
-pub(crate) fn rename_path_images(kind: &mut EffectKind, from: &str, to: &str) {
+pub(crate) fn rename_path_images<'a>(kind: &mut EffectKind, remap: &impl Fn(&str) -> Option<&'a str>) {
     let EffectKind::Path(shapes) = kind else { return };
 
     for shape in shapes {
         for pointer in ["/mask_image", "/brush/alpha_image"] {
             if let Some(image) = shape.paint.pointer_mut(pointer)
-                && image.as_str() == Some(from)
+                && let Some(next) = image.as_str().and_then(remap)
             {
-                *image = serde_json::Value::String(to.to_string());
+                *image = serde_json::Value::String(next.to_owned());
             }
         }
     }

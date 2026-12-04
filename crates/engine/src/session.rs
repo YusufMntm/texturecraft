@@ -1024,7 +1024,7 @@ impl Session {
         self.sync_caches()?;
         let (baked_removed_or_replaced, added_baked_names, changed_baked_names) = self.sync_baked_images();
         self.follow_renamed_baked_resources(previous_document);
-        if baked_removed_or_replaced {
+        if baked_removed_or_replaced && !self.view_image.as_ref().is_some_and(|name| self.doc.resources.contains_key(name)) {
             self.drop_missing_image_view();
         }
 
@@ -1357,7 +1357,6 @@ impl Session {
     /// modified, invalidate what changed, and keep the paint target valid.
     fn after_history(&mut self, other: &Document) -> Result<()> {
         self.try_invalidate_changed(other)?;
-        self.follow_renamed_resources(other);
 
         // Pending operations may still hold layer IDs from the discarded snapshot
         self.doc.project.next_id = self.doc.project.next_id.max(other.project.next_id);
@@ -1426,26 +1425,6 @@ impl Session {
         ]
         .into_iter()
         .flatten()
-    }
-
-    /// Points tool images at a resource's name on this side of an undone or redone rename
-    fn follow_renamed_resources(&mut self, other: &Document) {
-        let names: Vec<String> = self.tool_images_mut().map(|name| name.clone()).collect();
-        let renames: Vec<(String, String)> = names
-            .into_iter()
-            .filter(|name| !self.doc.resources.contains_key(name))
-            .filter_map(|name| {
-                let bytes = other.resources.get(&name)?;
-                let to = self.doc.resources.iter().find(|(_, here)| Arc::ptr_eq(here, bytes)).map(|(here, _)| here.clone())?;
-                Some((name, to))
-            })
-            .collect();
-
-        for (name, to) in renames {
-            for tool_image in self.tool_images_mut().filter(|tool_image| **tool_image == name) {
-                tool_image.clone_from(&to);
-            }
-        }
     }
 
     /// Recomposite dirty tiles of every texture set (with the live stroke preview). Returns

@@ -101,7 +101,12 @@ impl Session {
 
     /// Like [`Self::import_resource_bytes`], with `prefix` put in front of the resource's name
     pub fn import_resource_bytes_prefixed(&mut self, prefix: &str, file_name: &str, bytes: Vec<u8>) -> Result<String> {
-        self.edit("Import resource", |session| session.add_image_resource_prefixed(prefix, file_name, bytes))
+        self.edit("Import resource", |session| {
+            let before = session.doc.clone();
+            let name = session.add_image_resource_prefixed(prefix, file_name, bytes)?;
+            crate::baked_image_entry::retarget_baked_map_references(&before, &mut session.doc);
+            Ok(name)
+        })
     }
 
     /// [`Self::import_resource_bytes`] while the bytes and the decoded pixels fit in `budget` bytes
@@ -276,8 +281,10 @@ fn import_file_within(s: &mut Session, path: &str, prefix: &str, budget: u64) ->
     check_decode_budget(path, &bytes, budget, 0)?;
 
     s.edit("Import resource", |session| {
+        let before = session.doc.clone();
         let name = session.add_image_resource_prefixed(prefix, path, bytes)?;
         session.doc.project.resource_sources.insert(name.clone(), source);
+        crate::baked_image_entry::retarget_baked_map_references(&before, &mut session.doc);
         Ok(name)
     })
 }
@@ -351,8 +358,10 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     s.edit("Remove resource", |s| {
+        let before = s.doc.clone();
         s.doc.resources.remove(&name);
         s.doc.project.resource_sources.remove(&name);
+        crate::baked_image_entry::retarget_baked_map_references(&before, &mut s.doc);
         Ok(())
     })?;
     s.sync_images();
@@ -416,7 +425,9 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(command, format!("a resource named `{to}` exists already")));
     }
 
+    let cached_image = s.images.get(&name).cloned();
     s.edit("Rename resource", |s| {
+        let before = s.doc.clone();
         let bytes = s.doc.resources.remove(&name).ok_or_else(|| bad(command, format!("no resource `{name}`")))?;
         s.doc.resources.insert(to.clone(), bytes);
 
@@ -431,15 +442,15 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(command, format!("`{name}` is used somewhere it can't be renamed")));
         }
 
+        crate::baked_image_entry::retarget_baked_map_references(&before, &mut s.doc);
         Ok(())
     })?;
 
-    for tool_image in s.tool_images_mut().filter(|tool_image| **tool_image == name) {
-        tool_image.clone_from(&to);
+    // The decoded pixels are the same: move them without dropping a baked map that took over `name`
+    if !s.baked_images.contains_key(&name) {
+        s.images.remove(&name);
     }
-
-    // The decoded pixels are the same: they move instead of decoding again
-    if let Some(image) = s.images.remove(&name) {
+    if let Some(image) = cached_image {
         s.images.insert(to.clone(), image);
     }
     if s.library_alphas.remove(&name) {
@@ -450,8 +461,8 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "name": to }))
 }
 
-/// Points every layer, effect, stored path and the environment that read image resource `from` at `to`
-pub(crate) fn rename_references(project: &mut texturecraft_core::Project, from: &str, to: &str) {
+/// Points every layer, effect, stored path and the environment that read an image mapped by `remap` at its replacement, in one pass
+pub(crate) fn rename_references_with<'a>(project: &mut texturecraft_core::Project, remap: impl Fn(&str) -> Option<&'a str>) {
     for layer in project.layers.values_mut() {
         let fill_images: Vec<&mut String> = match &mut layer.kind {
             LayerKind::Fill(fill) => fill.images_mut().collect(),
@@ -460,18 +471,25 @@ pub(crate) fn rename_references(project: &mut texturecraft_core::Project, from: 
         let effects = layer.mask.iter_mut().flat_map(|mask| mask.effects.iter_mut()).chain(&mut layer.content_effects);
         let mut images = fill_images;
         for effect in effects {
-            crate::path_tool::rename_path_images(&mut effect.kind, from, to);
+            crate::path_tool::rename_path_images(&mut effect.kind, &remap);
             images.extend(effect.images_mut());
         }
 
-        for image in images.into_iter().filter(|image| *image == from) {
-            *image = to.to_string();
+        for image in images {
+            if let Some(next) = remap(image.as_str()) {
+                *image = next.to_owned();
+            }
         }
     }
 
-    if project.display.environment_resource() == Some(from) {
-        project.display.environment = format!("{}{to}", texturecraft_core::project::ENV_RESOURCE_PREFIX);
+    if let Some(next) = project.display.environment_resource().and_then(&remap) {
+        project.display.environment = format!("{}{next}", texturecraft_core::project::ENV_RESOURCE_PREFIX);
     }
+}
+
+/// Points every layer, effect, stored path and the environment that read image resource `from` at `to`
+pub(crate) fn rename_references(project: &mut texturecraft_core::Project, from: &str, to: &str) {
+    rename_references_with(project, |name| (name == from).then_some(to));
 }
 
 /// Every image resource a layer, mask effect, stored path or the environment of `project` uses
@@ -507,10 +525,12 @@ fn remove_unused(session: &mut Session, _: &Value) -> Result<Value> {
 
     if !unused.is_empty() {
         session.edit("Remove unused resources", |session| {
+            let before = session.doc.clone();
             for name in &unused {
                 session.doc.resources.remove(name);
                 session.doc.project.resource_sources.remove(name);
             }
+            crate::baked_image_entry::retarget_baked_map_references(&before, &mut session.doc);
 
             Ok(())
         })?;

@@ -165,9 +165,11 @@ impl Session {
         };
 
         let id = self.edit("Add smart material", |s| {
+            let before = s.doc.clone();
             for (name, bytes) in &source.resources {
                 s.doc.resources.entry(name.clone()).or_insert_with(|| Arc::clone(bytes));
             }
+            crate::baked_image_entry::retarget_baked_map_references(&before, &mut s.doc);
 
             let ts = s.ts();
             let sel = s.selected_layer();
