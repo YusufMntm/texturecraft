@@ -8,11 +8,13 @@ use texturecraft_engine::core::{
 };
 
 use crate::TextureCraftApp;
-use crate::i18n::{baked_map_label, tr, trf};
-use crate::layer_toolbar::menu_frame;
+use crate::channel_name_edit::ChannelNameEdit;
+use crate::channel_row_action::ChannelRowAction;
+use crate::i18n::{baked_map_label, n_, tr, trf};
+use crate::layer_toolbar::{AddItem, ItemIcon, menu_frame, menu_row, menu_width};
 use crate::picker_group::PickerGroup;
 use crate::picker_tab::PickerTab;
-use crate::property_sheet::{PropertySheet, option_row};
+use crate::property_sheet::{PropertySheet, option_row, paint_keyboard_focus};
 use crate::resource_picker;
 use crate::resource_picker_item::ResourcePickerItem;
 use crate::shader_settings::INSTANCE_NAME;
@@ -34,6 +36,11 @@ const FORMAT_LIST_WIDTH: f32 = 120.0;
 const MENU_PADDING: f32 = 3.0;
 /// Space between a channel's gear and its format list
 const MENU_GAP: f32 = 1.0;
+
+/// Inline rename field geometry: horizontal text inset, vertical padding, and minimum width before hiding format text
+const EDIT_TEXT_X: f32 = 4.0;
+const EDIT_FIELD_INSET: f32 = 3.0;
+const MIN_EDIT_WIDTH: f32 = 60.0;
 
 /// Height to normal strength's slider range
 const HEIGHT_STRENGTH_RANGE: std::ops::RangeInclusive<f32> = 0.0..=10.0;
@@ -109,6 +116,11 @@ fn general(app: &mut TextureCraftApp, sheet: &mut PropertySheet<'_>, ts: usize, 
     sheet.dropdown(tr("Shader Instance"), 0, &[0], |_| tr(INSTANCE_NAME).to_owned(), None);
 }
 
+/// Display name of `channel` in `set`: the user's custom name (untranslated) or the translated built-in label
+pub(crate) fn channel_display_name(set: &TextureSet, channel: Channel) -> &str {
+    set.custom_channel_name(channel).unwrap_or_else(|| tr(channel.label()))
+}
+
 /// Add or remove channels, a row per channel (name, format and its list, ×), then how they mix
 fn channels(app: &mut TextureCraftApp, sheet: &mut PropertySheet<'_>, ts: usize, set: &TextureSet) {
     sheet.section(tr("Channels"), false);
@@ -116,15 +128,30 @@ fn channels(app: &mut TextureCraftApp, sheet: &mut PropertySheet<'_>, ts: usize,
     if manage.clicked() {
         crate::channel_manager::ChannelManager::open(app, &manage, ts);
     }
+
+    let owner = (app.session.project_id, app.session.mesh_id);
+    let mut edit = ChannelNameEdit::load(sheet.ui.ctx(), owner, ts).filter(|active| set.has_channel(active.channel));
     for (channel, format) in set.formats() {
-        let (picked, remove) = channel_row(sheet, channel, format);
-        if let Some(picked) = picked {
-            app.run("textureSet.channel.format", json!({"ts": ts, "channel": channel.id(), "format": picked.label()}));
-        }
-        if remove {
-            app.run("textureSet.channel.remove", json!({"ts": ts, "channel": channel.id()}));
+        match channel_row(sheet, set, owner, ts, channel, format, &mut edit) {
+            Some(ChannelRowAction::Format(picked)) => {
+                app.run("textureSet.channel.format", json!({"ts": ts, "channel": channel.id(), "format": picked.label()}));
+            }
+            Some(ChannelRowAction::Rename(name)) => {
+                app.run("textureSet.renameChannel", json!({"ts": ts, "channel": channel.id(), "name": name}));
+            }
+            Some(ChannelRowAction::ResetName) => {
+                app.run("textureSet.renameChannel", json!({"ts": ts, "channel": channel.id(), "reset": true}));
+            }
+            Some(ChannelRowAction::Remove) => {
+                if edit.as_ref().is_some_and(|active| active.channel == channel) {
+                    edit = None;
+                }
+                app.run("textureSet.channel.remove", json!({"ts": ts, "channel": channel.id()}));
+            }
+            None => {}
         }
     }
+    ChannelNameEdit::save(sheet.ui.ctx(), edit);
 
     let mixing = NormalMixing::ALL;
     let mixing_name = |mixing| tr(if mixing == NormalMixing::Combine { "Combine" } else { "Replace" }).to_owned();
@@ -168,24 +195,31 @@ fn channels(app: &mut TextureCraftApp, sheet: &mut PropertySheet<'_>, ts: usize,
     }
 }
 
-/// A channel: its name, its format with the gear that lists the formats, and × (Base color stays); returns the format picked and whether × was clicked
-fn channel_row(sheet: &mut PropertySheet<'_>, channel: Channel, format: ChannelFormat) -> (Option<ChannelFormat>, bool) {
+/// A channel: its name (editable inline for user channels), its format with the gear that lists the formats, and × (Base color stays)
+fn channel_row(
+    sheet: &mut PropertySheet<'_>,
+    set: &TextureSet,
+    owner: (u64, u64),
+    ts: usize,
+    channel: Channel,
+    format: ChannelFormat,
+    edit: &mut Option<ChannelNameEdit>,
+) -> Option<ChannelRowAction> {
     sheet.embed(|ui| {
         if ui.available_width() < 2.0 * GLYPH_BUTTON + GLYPH_GAP {
-            return (None, false);
+            return None;
         }
 
         let tokens = Tokens::get(ui.ctx());
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), CHANNEL_ROW_HEIGHT), Sense::hover());
-        let name = tr(channel.label());
-        let mut picked = None;
-        let mut removed = false;
+        let name = channel_display_name(set, channel);
+        let mut action = None;
 
         let remove = Rect::from_center_size(pos2(rect.right() - GLYPH_BUTTON * 0.5, rect.center().y), vec2(GLYPH_BUTTON, GLYPH_BUTTON));
         if channel != Channel::BaseColor
             && glyph_button(ui, ("tss_remove", channel.id()), remove, ic::X, &trf("Remove {channel}", &[("channel", &name)]), &tokens).clicked()
         {
-            removed = true;
+            action = Some(ChannelRowAction::Remove);
         }
 
         let gear = remove.translate(vec2(-GLYPH_BUTTON - GLYPH_GAP, 0.0));
@@ -196,26 +230,163 @@ fn channel_row(sheet: &mut PropertySheet<'_>, channel: Channel, format: ChannelF
             ui.add_space(MENU_PADDING);
             for option in ChannelFormat::ALL {
                 if option_row(ui, option.label(), option == format).clicked() && option != format {
-                    picked = Some(option);
+                    action = Some(ChannelRowAction::Format(option));
                 }
             }
             ui.add_space(MENU_PADDING);
         });
 
         let painter = ui.painter().clone();
-        let format_at = pos2(gear.left() - FORMAT_GAP, rect.center().y);
-        let format_rect = painter.text(format_at, Align2::RIGHT_CENTER, format.label(), FontId::proportional(CHANNEL_TEXT_SIZE), tokens.text_dim);
-        let name_rect = painter.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, name, semibold(CHANNEL_TEXT_SIZE), tokens.text);
-        painter.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, tokens.separator));
+        let format_galley = painter.layout_no_wrap(format.label().to_owned(), FontId::proportional(CHANNEL_TEXT_SIZE), tokens.text_dim);
+        let format_pos = pos2(gear.left() - FORMAT_GAP - format_galley.size().x, rect.center().y - format_galley.size().y * 0.5);
+        let format_rect = Rect::from_min_size(format_pos, format_galley.size());
 
-        // The drawn name and format read as labels
-        for (salt, text_rect, text) in [("tss_channel_name", name_rect, name), ("tss_channel_format", format_rect, format.label())] {
-            let label = ui.interact(text_rect, ui.scope_id().with((salt, channel.id())), Sense::hover());
-            label.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+        let name_right = (format_rect.left() - FORMAT_GAP).max(rect.left());
+        let name_id = ui.scope_id().with(("tss_channel_name", channel.id()));
+        let editing = edit.as_ref().is_some_and(|active| active.channel == channel);
+        let show_format = !editing || name_right - rect.left() >= MIN_EDIT_WIDTH;
+        if show_format {
+            painter.galley(format_pos, format_galley, tokens.text_dim);
+            let format_label = ui.interact(format_rect, ui.scope_id().with(("tss_channel_format", channel.id())), Sense::hover());
+            format_label.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format.label()));
         }
 
-        (picked, removed)
+        if editing {
+            let field_right = if show_format { name_right } else { (gear.left() - FORMAT_GAP).max(rect.left()) };
+            let field = Rect::from_min_max(pos2(rect.left() - EDIT_TEXT_X, rect.top() + EDIT_FIELD_INSET), pos2(field_right, rect.bottom() - EDIT_FIELD_INSET));
+            if let Some(submitted) = channel_edit_field(ui, edit, field, name_id, channel) {
+                let trimmed = submitted.trim();
+                if trimmed.is_empty() {
+                    if set.custom_channel_name(channel).is_some() {
+                        action = Some(ChannelRowAction::ResetName);
+                    }
+                } else if trimmed != set.channel_name(channel) {
+                    action = Some(ChannelRowAction::Rename(trimmed.to_owned()));
+                }
+            }
+        } else {
+            let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), semibold(CHANNEL_TEXT_SIZE), tokens.text);
+            job.wrap = egui::text::TextWrapping::truncate_at_width((name_right - rect.left()).max(0.0));
+            let galley = painter.layout_job(job);
+            let name_elided = galley.elided;
+            let name_pos = pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
+            let name_rect = Rect::from_min_size(name_pos, galley.size());
+
+            if channel.is_user() {
+                let name_hit = Rect::from_min_max(pos2(rect.left(), rect.top()), pos2(name_right, rect.bottom()));
+                let response = ui.interact(name_hit, name_id, Sense::click());
+                let response = if name_elided { response.on_hover_text(name) } else { response };
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListItem, ui.is_enabled(), name));
+                ui.ctx().accesskit_node_builder(response.id, |node| {
+                    node.set_has_popup(egui::accesskit::HasPopup::Menu);
+                    if set.custom_channel_name(channel).is_some() {
+                        node.set_description(channel.label());
+                    }
+                });
+                if response.hovered() {
+                    painter.rect_filled(name_hit.shrink2(vec2(0.0, EDIT_FIELD_INSET)), CornerRadius::same(GLYPH_ROUNDING), tokens.row_hover);
+                }
+                painter.galley(name_pos, galley, tokens.text);
+                paint_keyboard_focus(ui, &response, &tokens);
+
+                let rename_key = response.has_focus() && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F2));
+                if response.double_clicked() || rename_key {
+                    *edit = Some(ChannelNameEdit::start(owner, ts, channel, set.channel_name(channel).to_owned()));
+                }
+                let renamed = set.custom_channel_name(channel).is_some();
+                match channel_context_menu(ui, &response, renamed, &tokens) {
+                    Some(true) => *edit = Some(ChannelNameEdit::start(owner, ts, channel, set.channel_name(channel).to_owned())),
+                    Some(false) => action = Some(ChannelRowAction::ResetName),
+                    None => {}
+                }
+            } else {
+                painter.galley(name_pos, galley, tokens.text);
+                let label = ui.interact(name_rect, name_id, Sense::hover());
+                if name_elided {
+                    label.clone().on_hover_text(name);
+                }
+                label.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name));
+            }
+        }
+
+        painter.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, tokens.separator));
+        action
     })
+}
+
+/// Inline text field for renaming a user channel: Enter or clicking away returns the text, Escape drops it
+fn channel_edit_field(ui: &mut Ui, edit: &mut Option<ChannelNameEdit>, rect: Rect, return_to: egui::Id, channel: Channel) -> Option<String> {
+    let active = edit.as_mut()?;
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    let font = FontId::proportional(CHANNEL_TEXT_SIZE);
+    let text_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
+    let margin = vec2(EDIT_TEXT_X, ((rect.height() - text_height) * 0.5).max(0.0));
+    let response = child.add_sized(rect.size(), egui::TextEdit::singleline(&mut active.text).font(font).margin(margin));
+    let label = trf("Rename {channel}", &[("channel", &channel.label())]);
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_label(label));
+    if std::mem::take(&mut active.needs_focus) {
+        response.request_focus();
+    }
+    if !response.lost_focus() {
+        return None;
+    }
+
+    let finished = edit.take()?;
+    let raw_key = |key| {
+        ui.input(|input| input.raw.events.iter().any(|event| matches!(event, egui::Event::Key { key: pressed_key, pressed: true, .. } if *pressed_key == key)))
+    };
+    let entered = raw_key(egui::Key::Enter);
+    let escaped = raw_key(egui::Key::Escape);
+    if entered || escaped {
+        ui.memory_mut(|memory| memory.request_focus(return_to));
+    }
+    (!escaped).then_some(finished.text)
+}
+
+/// Right-click (and Shift+F10 / Menu key) menu for a user channel row: Some(true) = Rename, Some(false) = Reset Name
+fn channel_context_menu(ui: &Ui, response: &egui::Response, renamed: bool, tokens: &Tokens) -> Option<bool> {
+    let entries = [(ic::PENCIL_SIMPLE, n_("Rename"), true, true), (ic::ARROW_COUNTER_CLOCKWISE, n_("Reset Name"), renamed, false)];
+    let items = entries.map(|(glyph, short, enabled, _)| AddItem {
+        icon: ItemIcon::Glyph(glyph),
+        short,
+        long: short,
+        command: "",
+        params: serde_json::Value::Null,
+        enabled,
+    });
+    let mut popup = Popup::context_menu(response).frame(menu_frame(tokens));
+    let return_focus = popup.is_open() && ui.input(|input| input.key_pressed(egui::Key::Escape));
+
+    let from_keyboard = response.id.with("tss_channel_menu_from_keyboard");
+    let pressed =
+        |input: &mut egui::InputState| input.consume_key(egui::Modifiers::SHIFT, egui::Key::F10) || input.consume_key(egui::Modifiers::NONE, egui::Key::Menu);
+    if response.has_focus() && ui.input_mut(pressed) {
+        ui.data_mut(|data| data.insert_temp(from_keyboard, true));
+        popup = popup.open_memory(Some(egui::SetOpenCommand::Bool(true)));
+    } else if !popup.is_open() {
+        ui.data_mut(|data| data.remove::<bool>(from_keyboard));
+    }
+    if ui.data(|data| data.get_temp::<bool>(from_keyboard)).unwrap_or(false) {
+        popup = popup.anchor(response);
+    }
+
+    let mut picked = None;
+    popup.show(|ui| {
+        let width = menu_width(ui, &items);
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        ui.add_space(MENU_PADDING);
+        for (item, (.., action)) in items.iter().zip(entries) {
+            if menu_row(ui, width, item, tokens).clicked() {
+                picked = Some(action);
+                ui.close();
+            }
+        }
+        ui.add_space(MENU_PADDING);
+    });
+    if return_focus {
+        response.request_focus();
+    }
+    picked
 }
 
 /// The Bake Mesh Maps button (the bake mode's own icon), then a slot per map: a click lists the images, × clears it
