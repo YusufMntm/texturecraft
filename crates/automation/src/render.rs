@@ -83,7 +83,7 @@ impl Gpu {
                 }
             }
 
-            // The aux texture behind the mesh-map and mask views (rebuilt every render)
+            // The aux texture behind the mesh-map, mask and unshaded-channel views (rebuilt every render)
             let resolution = texturecraft_render::aux_size(cache.size);
             let aux = match session.view {
                 ViewMode::MeshMap(map) => Some((
@@ -93,6 +93,10 @@ impl Gpu {
                 ViewMode::Mask(id) if session.doc.project.locate(id).is_some_and(|(set, _, _)| set == set_index) => {
                     let extent = texturecraft_render::mask_view_extent(cache.size);
                     session.mask_view_rgba(id, extent).map(|rgba| (extent, rgba))
+                }
+                ViewMode::Channel(channel) if !channel.is_shaded() => {
+                    let extent = texturecraft_render::mask_view_extent(cache.size);
+                    session.channel_view_rgba(set_index, channel, extent).map(|rgba| (extent, rgba))
                 }
                 _ => None,
             };
@@ -205,8 +209,8 @@ pub fn path_trace(
 pub fn shade(s: &Session) -> Shade {
     let (view_mode, channel) = match s.view {
         ViewMode::Material => (0, 0),
-        ViewMode::Channel(c) => (1, c.index() as u32),
-        ViewMode::MeshMap(_) | ViewMode::Mask(_) | ViewMode::Image => (2, 0),
+        ViewMode::Channel(c) if c.is_shaded() => (1, c.index() as u32),
+        ViewMode::Channel(_) | ViewMode::MeshMap(_) | ViewMode::Mask(_) | ViewMode::Image => (2, 0),
         ViewMode::UvChecker => (3, 0),
         ViewMode::NormalHeightMesh => (4, 0),
     };
@@ -382,5 +386,28 @@ mod tests {
         assert!(!red(&left), "tile 1001 does not: {left:?}");
         let (_, _, scene) = gpu.render(&mut s, ViewKind::Scene, [160, 120], cam).unwrap();
         assert!(scene.chunks(4).any(red), "the 3D view samples the atlas");
+    }
+
+    #[test]
+    fn unshaded_channel_view_renders_painted_user_channel() {
+        let mut s = Session::new_project("t", texturecraft_engine::geom::primitives::plane(2.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut s, "textureSet.channel.add", &json!({"channel": "user0"})).unwrap();
+        execute(&mut s, "viewport.view", &json!({"mode": "user0"})).unwrap();
+        assert_eq!(shade(&s).view_mode, 2, "unshaded channels render through the unlit aux texture");
+
+        execute(&mut s, "tool.material", &json!({"channel": "user0", "solo": true, "value": 1.0})).unwrap();
+        execute(&mut s, "tool.brush", &json!({"size": 40, "hardness": 100, "flow": 100})).unwrap();
+        execute(&mut s, "tool.strokeUv", &json!({"points": [[0.5, 0.5]]})).unwrap();
+
+        let _turn = TestGpuTurn::take();
+        let Ok(mut gpu) = Gpu::new() else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+
+        let cam = s.camera;
+        let (w, h, px) = gpu.render(&mut s, ViewKind::Uv { ts: 0, zoom: 1.0, pan: [0.0, 0.0], rotation: 0.0 }, [128, 128], cam).unwrap();
+        let center = ((h / 2 * w + w / 2) * 4) as usize;
+        assert!(px[center] > 220 && px[center + 1] > 220 && px[center + 2] > 220, "painted User0 shows bright in 2D view: {:?}", &px[center..center + 4]);
     }
 }
