@@ -33,6 +33,23 @@ fn viewport_channels_and_view_command_accept_present_user_channels() {
 }
 
 #[test]
+fn removing_the_viewed_channel_from_the_active_set_returns_to_the_material_view() {
+    let mut s = plane_session();
+    let second = s.doc.project.texture_sets[0].clone();
+    s.doc.project.texture_sets.push(second);
+    s.update();
+    for ts in [0, 1] {
+        execute(&mut s, "textureSet.channel.add", &json!({"ts": ts, "channel": "user0"})).unwrap();
+    }
+    execute(&mut s, "viewport.view", &json!({"mode": "user0"})).unwrap();
+
+    // The other set still has User0, but the view shows the active set's composite
+    execute(&mut s, "textureSet.channel.remove", &json!({"ts": 0, "channel": "user0"})).unwrap();
+    assert_eq!(s.ts(), 0);
+    assert_eq!(s.view, ViewMode::Material);
+}
+
+#[test]
 fn user_channel_view_rgba_shows_painted_values_and_updates_on_undo() {
     let mut s = plane_session();
     execute(&mut s, "textureSet.channel.add", &json!({"channel": "user0"})).unwrap();

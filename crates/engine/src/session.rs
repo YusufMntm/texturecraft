@@ -1212,14 +1212,20 @@ impl Session {
             }
         }
 
+        self.drop_missing_channel_view();
+
+        Ok(())
+    }
+
+    /// Return to the material view when the viewed unshaded channel is no longer in the active
+    /// texture set (the set whose composite the channel view shows).
+    pub(crate) fn drop_missing_channel_view(&mut self) {
         if let ViewMode::Channel(channel) = self.view
             && !channel.is_shaded()
-            && !self.doc.project.texture_sets.iter().any(|set| set.has_channel(channel))
+            && !self.doc.project.texture_sets.get(self.ts()).is_some_and(|set| set.has_channel(channel))
         {
             self.view = ViewMode::Material;
         }
-
-        Ok(())
     }
 
     /// Whether a point edit, an uncommitted path preview, or a document edit can be undone
