@@ -620,8 +620,10 @@ pub struct Session {
     pub clipboard: Option<(Document, LayerId)>,
     /// Channel blending copied from an effect (see [`crate::effect_blending_cmds`])
     pub blending_clipboard: Option<crate::effect_blending_cmds::CopiedBlending>,
-    /// Decoded image resources (rebuilt from `doc.resources` by `Session::sync_images`).
+    /// Decoded image resources (rebuilt from `doc.resources` and `doc.baked` by `Session::sync_images`).
     pub images: texturecraft_compose::ImageStore,
+    /// Baked mesh maps currently exposed in `images`, keyed by their resource name.
+    pub(crate) baked_images: BTreeMap<String, crate::baked_image_entry::BakedImageEntry>,
     /// Resource names whose decoded pixels match a library alpha.
     pub(crate) library_alphas: BTreeSet<String>,
     /// Resources whose file was read for the Resources Updater, by name: the verdict stays while the file's size and time do
@@ -725,6 +727,7 @@ impl Session {
             clipboard: None,
             blending_clipboard: None,
             images: Default::default(),
+            baked_images: BTreeMap::new(),
             library_alphas: BTreeSet::new(),
             #[cfg(not(target_arch = "wasm32"))]
             resource_checks: std::collections::HashMap::new(),
@@ -983,6 +986,11 @@ impl Session {
     pub(crate) fn invalidate_changed(&mut self, previous_document: &Document) {
         self.follow_uv_layouts(&previous_document.project);
         self.sync_caches();
+        let (baked_removed_or_replaced, added_baked_names, changed_baked_names) = self.sync_baked_images();
+        self.follow_renamed_baked_resources(previous_document);
+        if baked_removed_or_replaced {
+            self.drop_missing_image_view();
+        }
 
         // Removed path effects must release their cached painted tiles
         if self.path_cache.as_ref().is_some_and(|cache| self.paths(cache.eid).is_none()) {
@@ -990,17 +998,20 @@ impl Session {
         }
 
         // Cached path pixels were painted with the mask images their paths name
-        let resource_changed = |name: &str| match (previous_document.resources.get(name), self.doc.resources.get(name)) {
-            (Some(previous), Some(current)) => !Arc::ptr_eq(previous, current),
-            (previous, current) => previous.is_some() != current.is_some(),
+        let resource_changed = |name: &str| {
+            changed_baked_names.contains(name)
+                || match (previous_document.resources.get(name), self.doc.resources.get(name)) {
+                    (Some(previous), Some(current)) => !Arc::ptr_eq(previous, current),
+                    (previous, current) => previous.is_some() != current.is_some(),
+                }
         };
         if self.path_cache.as_ref().is_some_and(|cache| cache.images().any(resource_changed)) {
             self.path_cache = None;
         }
 
         // Removed or replaced resources may change any set's rendered content
-        let removed_or_replaced_resource =
-            previous_document.resources.iter().any(|(name, previous)| !self.doc.resources.get(name).is_some_and(|current| Arc::ptr_eq(previous, current)));
+        let removed_or_replaced_resource = baked_removed_or_replaced
+            || previous_document.resources.iter().any(|(name, previous)| !self.doc.resources.get(name).is_some_and(|current| Arc::ptr_eq(previous, current)));
         if removed_or_replaced_resource {
             for cache in &mut self.caches {
                 cache.invalidate_all();
@@ -1009,8 +1020,14 @@ impl Session {
             return;
         }
 
-        let added_resource_names: BTreeSet<&str> =
-            self.doc.resources.keys().filter(|name| !previous_document.resources.contains_key(*name)).map(String::as_str).collect();
+        let added_resource_names: BTreeSet<&str> = self
+            .doc
+            .resources
+            .keys()
+            .filter(|name| !previous_document.resources.contains_key(*name))
+            .map(String::as_str)
+            .chain(added_baked_names.iter().map(String::as_str))
+            .collect();
         let is_added = |name: &str| added_resource_names.contains(name);
         let added_environment = self.doc.project.display.environment_resource().is_some_and(is_added);
         let uses_added_resource = |texture_set_index: usize| {

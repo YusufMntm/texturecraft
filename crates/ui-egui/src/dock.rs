@@ -1490,14 +1490,8 @@ pub(crate) fn image_menu(app: &mut TextureCraftApp, ui: &mut Ui) -> Option<Strin
     ui.data_mut(|data| data.insert_temp(search_id, search_text));
 
     // Release the resource-list borrow before drawing rows that update the preview cache
-    let matching_images: Vec<String> = app
-        .session
-        .doc
-        .resources
-        .keys()
-        .filter(|name| app.session.images.contains_key(name.as_str()) && (search_query.is_empty() || name.to_lowercase().contains(&search_query)))
-        .cloned()
-        .collect();
+    let matching_images: Vec<String> =
+        app.session.image_resource_names().into_iter().filter(|name| search_query.is_empty() || name.to_lowercase().contains(&search_query)).collect();
 
     let mut picked = None;
 

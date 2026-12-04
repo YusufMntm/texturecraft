@@ -13,6 +13,7 @@ mod anchored_micro_edit;
 pub mod bake;
 pub mod bake_log_cmds;
 pub mod bake_preview;
+mod baked_image_entry;
 pub mod brush_device;
 pub mod brush_preset_cmds;
 pub mod camera_cmds;

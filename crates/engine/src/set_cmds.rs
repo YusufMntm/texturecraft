@@ -505,8 +505,27 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 
         name.to_string()
     };
+    let old_baked: Vec<(usize, texturecraft_core::BakedMap, String)> =
+        s.baked_images.iter().map(|(name, entry)| (entry.texture_set, entry.map, name.clone())).collect();
     s.edit("Rename texture set", |s| {
         s.doc.project.texture_set_mut(ts)?.name = name;
+        let changed: Vec<(String, String)> = old_baked
+            .iter()
+            .filter_map(|(set_index, map, old_name)| {
+                let new_name = crate::baked_image_entry::baked_map_name_in(&s.doc, *set_index, *map)?;
+                (new_name != *old_name).then(|| (old_name.clone(), new_name))
+            })
+            .collect();
+
+        // Two-step rename avoids collisions when another set's disambiguated name shifts into an old name
+        let placeholders: Vec<(String, String, String)> =
+            changed.into_iter().enumerate().map(|(index, (old_name, new_name))| (old_name, format!("\0baked_rename_{index}\0"), new_name)).collect();
+        for (old_name, placeholder, _) in &placeholders {
+            crate::resource_cmds::rename_references(&mut s.doc.project, old_name, placeholder);
+        }
+        for (_, placeholder, new_name) in &placeholders {
+            crate::resource_cmds::rename_references(&mut s.doc.project, placeholder, new_name);
+        }
         Ok(())
     })?;
     Ok(Value::Null)

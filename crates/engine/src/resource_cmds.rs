@@ -22,9 +22,25 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             import
         ),
-        cmd!("resource.list", "List resources", [], None, "{}", always, |s, _| Ok(list(s))),
+        cmd!(
+            "resource.list",
+            "List resources",
+            [],
+            None,
+            "{} → [{name, bytes, width, height, baked?, ts?, map?}] — imported resources and baked mesh maps",
+            always,
+            |s, _| Ok(list(s))
+        ),
         cmd!("resource.remove", "Remove resource", [], None, "{name}", always, remove),
-        cmd!("resource.export", "Export resource", [], None, "{name, path} — the resource's file as it was imported", always, export),
+        cmd!(
+            "resource.export",
+            "Export resource",
+            [],
+            None,
+            "{name, path} — the resource's file as imported, or a 16-bit PNG for a baked mesh map",
+            always,
+            export
+        ),
         cmd!(
             "resource.rename",
             "Rename resource",
@@ -133,7 +149,9 @@ impl Session {
             base.insert_str(0, &prefix);
         }
 
-        let name = unique_resource_name(base, |name| self.doc.resources.contains_key(name) || crate::fill_alpha::library_alpha_of(name).is_some());
+        let name = unique_resource_name(base, |name| {
+            self.doc.resources.contains_key(name) || self.baked_images.contains_key(name) || crate::fill_alpha::library_alpha_of(name).is_some()
+        });
 
         self.doc.resources.insert(name.clone(), Arc::new(bytes));
         name
@@ -141,8 +159,8 @@ impl Session {
 
     /// Decode resources that are not decoded yet and forget removed ones (after undo, redo, load).
     pub fn sync_images(&mut self) {
-        self.images.retain(|name, _| self.doc.resources.contains_key(name));
-        self.library_alphas.retain(|name| self.images.contains_key(name));
+        self.images.retain(|name, _| self.doc.resources.contains_key(name) || self.baked_images.contains_key(name));
+        self.library_alphas.retain(|name| self.doc.resources.contains_key(name) && self.images.contains_key(name));
 
         let mut linked_packages = std::collections::HashSet::new();
         let mut linked_images = std::collections::HashMap::new();
@@ -183,6 +201,7 @@ impl Session {
             }
         }
 
+        self.sync_baked_images();
         self.drop_missing_image_view();
     }
 
@@ -207,16 +226,27 @@ impl Session {
 }
 
 fn list(s: &Session) -> Value {
-    json!(
-        s.doc
-            .resources
-            .iter()
-            .map(|(k, v)| {
-                let (w, h) = s.images.get(k).map(|i| (i.width, i.height)).unwrap_or((0, 0));
-                json!({"name": k, "bytes": v.len(), "width": w, "height": h})
-            })
-            .collect::<Vec<_>>()
-    )
+    let imported = s.doc.resources.iter().map(|(k, v)| {
+        let (w, h) = s.images.get(k).map(|i| (i.width, i.height)).unwrap_or((0, 0));
+        (k.as_str(), json!({"name": k, "bytes": v.len(), "width": w, "height": h}))
+    });
+    let baked = s.baked_images.iter().map(|(name, entry)| {
+        (
+            name.as_str(),
+            json!({
+                "name": name,
+                "bytes": entry.bytes,
+                "width": entry.width,
+                "height": entry.height,
+                "baked": true,
+                "ts": entry.texture_set,
+                "map": entry.map.id(),
+            }),
+        )
+    });
+    let mut entries: Vec<(&str, Value)> = imported.chain(baked).collect();
+    entries.sort_by_key(|(name, _)| *name);
+    json!(entries.into_iter().map(|(_, entry)| entry).collect::<Vec<_>>())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -307,6 +337,9 @@ fn import(_: &mut Session, _: &Value) -> Result<Value> {
 
 fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let name = strp(p, "name").ok_or_else(|| bad("resource.remove", "`name` is required"))?.to_string();
+    if s.baked_images.contains_key(&name) {
+        return Err(bad("resource.remove", format!("`{name}` is a baked mesh map: clear it with textureSet.meshMap.clear")));
+    }
     if !s.doc.resources.contains_key(&name) {
         return Err(bad("resource.remove", format!("no resource `{name}`")));
     }
@@ -320,15 +353,25 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// Writes resource `name`'s bytes, as imported, to `path`
+/// Writes resource `name`'s bytes (or a 16-bit PNG for a baked mesh map) to `path`
 #[cfg(not(target_arch = "wasm32"))]
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let command = "resource.export";
     let name = strp(p, "name").ok_or_else(|| bad(command, "`name` is required"))?;
     let path = strp(p, "path").ok_or_else(|| bad(command, "`path` is required"))?;
-    let bytes = s.doc.resources.get(name).ok_or_else(|| bad(command, format!("no resource `{name}`")))?;
+    let bytes: std::borrow::Cow<'_, [u8]> = if let Some(bytes) = s.doc.resources.get(name) {
+        std::borrow::Cow::Borrowed(bytes.as_slice())
+    } else if let Some(entry) = s.baked_images.get(name) {
+        let baked = s.doc.baked.get(&entry.texture_set).ok_or_else(|| bad(command, format!("no resource `{name}`")))?;
+        let data = baked.maps.get(&entry.map).ok_or_else(|| bad(command, format!("no resource `{name}`")))?;
+        let png = texturecraft_formats::mcmat::mesh_map_png(baked.resolution, entry.map.components(), data)
+            .map_err(|error| bad(command, format!("cannot encode {name}: {error}")))?;
+        std::borrow::Cow::Owned(png)
+    } else {
+        return Err(bad(command, format!("no resource `{name}`")));
+    };
 
-    std::fs::write(path, bytes.as_slice()).map_err(|error| bad(command, format!("cannot write {path}: {error}")))?;
+    std::fs::write(path, bytes.as_ref()).map_err(|error| bad(command, format!("cannot write {path}: {error}")))?;
 
     Ok(json!({ "path": path }))
 }
@@ -343,6 +386,9 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let command = "resource.rename";
     let name = strp(p, "name").ok_or_else(|| bad(command, "`name` is required"))?.to_string();
     let to = strp(p, "to").ok_or_else(|| bad(command, "`to` is required"))?.trim();
+    if s.baked_images.contains_key(&name) {
+        return Err(bad(command, format!("`{name}` is a baked mesh map and cannot be renamed")));
+    }
     if !s.doc.resources.contains_key(&name) {
         return Err(bad(command, format!("no resource `{name}`")));
     }
@@ -360,7 +406,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "name": name }));
     }
 
-    if s.doc.resources.contains_key(&to) || crate::fill_alpha::library_alpha_of(&to).is_some() {
+    if s.doc.resources.contains_key(&to) || s.baked_images.contains_key(&to) || crate::fill_alpha::library_alpha_of(&to).is_some() {
         return Err(bad(command, format!("a resource named `{to}` exists already")));
     }
 
@@ -399,7 +445,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Points every layer, effect, stored path and the environment that read image resource `from` at `to`
-fn rename_references(project: &mut texturecraft_core::Project, from: &str, to: &str) {
+pub(crate) fn rename_references(project: &mut texturecraft_core::Project, from: &str, to: &str) {
     for layer in project.layers.values_mut() {
         let fill_images: Vec<&mut String> = match &mut layer.kind {
             LayerKind::Fill(fill) => fill.images_mut().collect(),
@@ -662,7 +708,8 @@ mod tests {
 
         let reopened = Session::from_project_bytes(&session.to_project_bytes().unwrap()).unwrap();
 
-        assert_eq!(reopened.images.len(), names.len());
+        assert_eq!(reopened.doc.resources.len(), names.len());
+        assert_eq!(reopened.images.len(), session.images.len());
         for name in names {
             assert!(reopened.images.contains_key(&name), "missing image after reload: {name}");
             assert!(name.ends_with(".png"));
