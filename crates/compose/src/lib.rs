@@ -10,6 +10,7 @@
 pub mod axis_frame;
 mod baked_maps;
 pub mod below;
+pub mod cache_budget;
 mod channel_store;
 mod curvature_size_level;
 pub mod curvature_sizes;
@@ -57,6 +58,7 @@ mod slope_texel;
 mod slot_placement;
 mod soft_box;
 pub mod solo;
+pub mod stencil_samples;
 pub mod store;
 mod texel_edge;
 mod texture_layer;
