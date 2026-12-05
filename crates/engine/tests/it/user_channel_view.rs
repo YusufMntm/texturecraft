@@ -103,3 +103,56 @@ fn unshaded_color_and_signed_channels_encode_as_display_views() {
     let displacement = s.channel_view_rgba(0, Channel::Displacement, (64, 64)).unwrap();
     assert!(displacement[mid].abs_diff(128) <= 1, "zero displacement is mid-gray: {:?}", &displacement[mid..mid + 4]);
 }
+
+#[test]
+fn switching_texture_sets_drops_an_absent_channel_view_and_keeps_a_present_one() {
+    let mut mesh = primitives::plane(2.0, 1);
+    mesh.append(&primitives::plane(2.0, 1));
+    mesh.append(&primitives::plane(2.0, 1));
+    let mut s = Session::new_project("t", mesh, "three-planes", None, 128).unwrap();
+    assert_eq!(s.set_count(), 3);
+
+    // Sets 0 and 1 have User0; set 2 does not
+    for ts in [0, 1] {
+        execute(&mut s, "textureSet.channel.add", &json!({"ts": ts, "channel": "user0"})).unwrap();
+    }
+    let layer_1 = s.doc.project.texture_set(1).unwrap().stack[0];
+    let layer_2 = s.doc.project.texture_set(2).unwrap().stack[0];
+
+    // textureSet.select keeps the view when the target set has User0 and drops it when absent
+    execute(&mut s, "viewport.view", &json!({"mode": "user0"})).unwrap();
+    execute(&mut s, "textureSet.select", &json!({"ts": 1})).unwrap();
+    assert_eq!(s.ts(), 1);
+    assert_eq!(s.view, ViewMode::Channel(Channel::User0));
+
+    execute(&mut s, "textureSet.select", &json!({"ts": 2})).unwrap();
+    assert_eq!(s.ts(), 2);
+    assert_eq!(s.view, ViewMode::Material);
+
+    // Cross-set layer.select (single, toggle, and list) follows the same rule
+    execute(&mut s, "textureSet.select", &json!({"ts": 0})).unwrap();
+    execute(&mut s, "viewport.view", &json!({"mode": "user0"})).unwrap();
+    execute(&mut s, "layer.select", &json!({"layer": layer_1.0})).unwrap();
+    assert_eq!(s.ts(), 1);
+    assert_eq!(s.view, ViewMode::Channel(Channel::User0));
+
+    execute(&mut s, "layer.select", &json!({"layer": layer_2.0})).unwrap();
+    assert_eq!(s.ts(), 2);
+    assert_eq!(s.view, ViewMode::Material);
+
+    execute(&mut s, "textureSet.select", &json!({"ts": 0})).unwrap();
+    execute(&mut s, "viewport.view", &json!({"mode": "user0"})).unwrap();
+    execute(&mut s, "layer.select", &json!({"layer": layer_2.0, "toggle": true})).unwrap();
+    assert_eq!(s.ts(), 2);
+    assert_eq!(s.view, ViewMode::Material);
+
+    execute(&mut s, "textureSet.select", &json!({"ts": 0})).unwrap();
+    execute(&mut s, "viewport.view", &json!({"mode": "user0"})).unwrap();
+    execute(&mut s, "layer.select", &json!({"layers": [layer_1.0]})).unwrap();
+    assert_eq!(s.ts(), 1);
+    assert_eq!(s.view, ViewMode::Channel(Channel::User0));
+
+    execute(&mut s, "layer.select", &json!({"layers": [layer_2.0]})).unwrap();
+    assert_eq!(s.ts(), 2);
+    assert_eq!(s.view, ViewMode::Material);
+}

@@ -777,7 +777,9 @@ mod tests {
         };
 
         let cam = s.camera;
-        let (w, h, px) = gpu.render(&mut s, ViewKind::Uv { ts: 0, zoom: 1.0, pan: [0.0, 0.0], rotation: 0.0 }, [128, 128], cam).unwrap();
+        let (w, h, px) = gpu
+            .render(&mut s, ViewKind::Uv { ts: 0, zoom: 1.0, pan: [0.0, 0.0], rotation: 0.0 }, [128, 128], cam, texturecraft_render::DEFAULT_BACKGROUND)
+            .unwrap();
         let center = ((h / 2 * w + w / 2) * 4) as usize;
         assert!(px[center] > 220 && px[center + 1] > 220 && px[center + 2] > 220, "painted User0 shows bright in 2D view: {:?}", &px[center..center + 4]);
     }

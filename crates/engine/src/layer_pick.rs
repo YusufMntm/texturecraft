@@ -71,6 +71,7 @@ impl Session {
             self.tool.clone_source = None;
         }
         self.active_set = ts;
+        self.drop_missing_channel_view();
         self.select_one(ts, id);
         self.open_folders_holding(id);
         self.target = StackTarget::Content;

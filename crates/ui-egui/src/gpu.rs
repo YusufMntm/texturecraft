@@ -1804,6 +1804,7 @@ pub(crate) mod tests {
         let mut s = session(false);
         execute(&mut s, "textureSet.channel.add", &json!({"channel": "user0"})).unwrap();
         execute(&mut s, "viewport.view", &json!({"mode": "user0"})).unwrap();
+        s.update();
 
         let first = gpu.sync(&mut s, Some(AuxView::Channel(Channel::User0)), None, 0, 0.0);
         assert_eq!(first.aux.len(), 1);
@@ -1814,6 +1815,7 @@ pub(crate) mod tests {
 
         execute(&mut s, "layer.add.fill", &json!({})).unwrap();
         execute(&mut s, "layer.fill.set", &json!({"channel": "user0", "value": 0.75})).unwrap();
+        s.update();
         let updated = gpu.sync(&mut s, Some(AuxView::Channel(Channel::User0)), None, 0, 0.0);
         assert_eq!(updated.aux.len(), 1, "editing the channel refreshes the aux upload");
         assert!(updated.aux[0].2.as_chunks::<4>().0.iter().any(|pixel| pixel[0] > 180 && pixel[0] == pixel[1] && pixel[1] == pixel[2]));
