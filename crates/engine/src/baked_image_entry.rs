@@ -8,6 +8,7 @@ use texturecraft_core::{BakedMap, Project};
 
 use crate::baked_map_transitions::BakedMapTransitions;
 use crate::session::Document;
+use crate::tiled_replacement::TiledReplacement;
 use crate::{EngineError, Result, Session};
 
 /// A baked mesh map currently exposed in [`Session::images`] under its resource name
@@ -117,7 +118,7 @@ pub(crate) fn baked_map_transitions(previous: &Document, current: &Document) -> 
                     transitions.renames.insert(old_name, new_name);
                 }
             } else {
-                transitions.tiled_replacements.insert(old_name, imported);
+                transitions.tiled_replacements.insert(old_name, TiledReplacement { texture_set, map, tiles: imported });
             }
         } else {
             transitions.removed.insert(old_name);
@@ -141,10 +142,44 @@ pub(crate) fn baked_map_transitions(previous: &Document, current: &Document) -> 
 pub(crate) fn retarget_baked_map_references(previous: &Document, current: &mut Document) {
     let mut transitions = baked_map_transitions(previous, current);
 
-    // Upgrade UV-tiled imports to ImageTiles and clear any remaining single-image references before another map takes the vacated name
+    // Upgrade owning-set UV-tiled references to ImageTiles; preserve a whole-atlas resource for any other consumer that still reads the atlas
     if !transitions.tiled_replacements.is_empty() {
         crate::resource_cmds::replace_with_tiled_references(&mut current.project, &transitions.tiled_replacements);
-        transitions.removed.extend(transitions.tiled_replacements.keys().cloned());
+
+        let remaining: HashSet<String> = crate::resource_cmds::project_images(&current.project).into_iter().collect();
+        let current_baked: HashSet<String> = baked_map_names(current).into_iter().map(|(name, _, _)| name).collect();
+        for (old_name, replacement) in &transitions.tiled_replacements {
+            if !remaining.contains(old_name) {
+                transitions.removed.insert(old_name.clone());
+                continue;
+            }
+
+            let preserved = current.baked.get(&replacement.texture_set).and_then(|baked| {
+                let data = baked.maps.get(&replacement.map)?;
+                let height = baked.height(replacement.map);
+                let limit = texturecraft_formats::MAX_IMAGE_SIZE;
+                if baked.resolution == 0 || height == 0 || baked.resolution > limit || height > limit {
+                    return None;
+                }
+
+                texturecraft_formats::mcmat::mesh_map_png(baked.resolution, replacement.map.components(), data).ok()
+            });
+            if let Some(png) = preserved {
+                let sanitized = texturecraft_formats::sanitize_resource_name(old_name);
+                let saved_name = crate::resource_cmds::unique_resource_name(sanitized, |candidate| {
+                    current.resources.contains_key(candidate)
+                        || current_baked.contains(candidate)
+                        || (candidate != old_name && remaining.contains(candidate))
+                        || crate::fill_alpha::library_alpha_of(candidate).is_some()
+                });
+                current.resources.insert(saved_name.clone(), Arc::new(png));
+                if saved_name != *old_name {
+                    transitions.renames.insert(old_name.clone(), saved_name);
+                }
+            } else {
+                transitions.removed.insert(old_name.clone());
+            }
+        }
     }
 
     if !transitions.removed.is_empty() {
@@ -230,7 +265,7 @@ impl Session {
                 && same_baked_buffer(previous, baked.resolution, height, data)
                 && previous.image.upgrade().is_some_and(|existing| self.images.get(&name).is_some_and(|current| Arc::ptr_eq(current, &existing)))
             {
-                next_entries.insert(name, previous.clone());
+                next_entries.insert(name, BakedImageEntry { texture_set, map, ..previous.clone() });
                 continue;
             }
 
@@ -298,7 +333,7 @@ impl Session {
         }
 
         let mut transitions = baked_map_transitions(other, &self.doc);
-        transitions.removed.extend(transitions.tiled_replacements.keys().cloned());
+        transitions.removed.extend(transitions.tiled_replacements.keys().filter(|name| !self.doc.resources.contains_key(*name)).cloned());
 
         // Undoing a single-file mesh map import moves tool selections back from the removed imported file to the restored generated map
         for (new_name, texture_set, map) in baked_map_names(&self.doc) {

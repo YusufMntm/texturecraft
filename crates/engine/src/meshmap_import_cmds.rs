@@ -113,10 +113,8 @@ fn import_with_budget(s: &mut Session, p: &Value, max_bytes: u64) -> Result<Valu
         Ok(assigned)
     });
 
-    // Forget images decoded during an edit that rolled back
-    if result.is_err() {
-        s.sync_images();
-    }
+    // Decode any preserved whole-atlas resource and drop images decoded during a rolled-back edit
+    s.sync_images();
 
     Ok(json!({ "assigned": result?, "unmatched": unmatched }))
 }

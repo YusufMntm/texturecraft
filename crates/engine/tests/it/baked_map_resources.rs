@@ -122,6 +122,13 @@ fn renaming_a_texture_set_moves_baked_map_resource_references_and_export_writes_
     execute(&mut session, "resource.export", &json!({"name": renamed, "path": path.to_str().unwrap()})).unwrap();
     let exported = std::fs::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
+
+    use image::ImageDecoder as _;
+    let reader = image::ImageReader::new(std::io::Cursor::new(&exported)).with_guessed_format().unwrap();
+    assert_eq!(reader.format(), Some(image::ImageFormat::Png), "baked map export must write a PNG");
+    let decoder = reader.into_decoder().unwrap();
+    assert_eq!(decoder.color_type(), image::ColorType::Rgb16, "baked ID map export must be 16-bit RGB PNG");
+    assert_eq!(decoder.dimensions(), (32, 32));
     let decoded = texturecraft_engine::formats::decode_image(&exported).unwrap();
     assert_eq!((decoded.width, decoded.height), (32, 32));
 
@@ -434,4 +441,196 @@ fn importing_a_tiled_replacement_mesh_map_upgrades_fill_to_image_tiles_and_undoe
     session.update();
     let restored_left = session.caches[0].composite.value(Channel::Roughness, width / 4, height / 2)[0];
     assert!((restored_left - before_left).abs() < 1e-4, "undo restores original baked fill: got {restored_left}, want {before_left}");
+}
+
+/// Two-set UDIM mesh: `SetA` on tiles 1001 and 1002, `SetB` on tile 1003
+fn two_set_udim_session() -> Session {
+    let mut mesh = primitives::udim_plane();
+    mesh.materials[0] = "SetA".into();
+
+    let mut set_b = primitives::plane(2.0, 16);
+    set_b.materials[0] = "SetB".into();
+    for position in &mut set_b.positions {
+        position.x += 4.0;
+    }
+    for uv in &mut set_b.uvs {
+        uv.x += 2.0;
+    }
+    mesh.append(&set_b);
+
+    Session::new_project("TwoSetUdim", mesh, "builtin:two_set_udim", None, RESOLUTION).unwrap()
+}
+
+#[test]
+fn importing_a_tiled_replacement_preserves_a_whole_atlas_for_other_sets() {
+    let mut session = two_set_udim_session();
+    assert_eq!(session.doc.project.texture_sets[0].uv_tiles, [1001, 1002]);
+    assert_eq!(session.doc.project.texture_sets[1].uv_tiles, [1003]);
+
+    execute(&mut session, "bake.run", &json!({"ts": 0, "resolution": 32, "maps": ["ambientOcclusion"], "dilation": 0, "ao": {"rays": 4}})).unwrap();
+    let original = session.baked_map_resource_name(0, BakedMap::AmbientOcclusion).unwrap().to_string();
+
+    execute(&mut session, "textureSet.select", &json!({"ts": 0})).unwrap();
+    let set_a_fill = execute(&mut session, "layer.add.fill", &Value::Null).unwrap()["layer"].as_u64().unwrap();
+    execute(&mut session, "layer.fill.set", &json!({"layer": set_a_fill, "channel": "roughness", "image": original})).unwrap();
+
+    execute(&mut session, "textureSet.select", &json!({"ts": 1})).unwrap();
+    let set_b_fill = execute(&mut session, "layer.add.fill", &Value::Null).unwrap()["layer"].as_u64().unwrap();
+    execute(&mut session, "layer.fill.set", &json!({"layer": set_b_fill, "channel": "roughness", "image": original})).unwrap();
+
+    let dir = std::env::temp_dir().join(format!("texturecraft-tiled-cross-set-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tile_1001 = dir.join("SetA_ao.1001.png");
+    let tile_1002 = dir.join("SetA_ao.1002.png");
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 40, 40, 255])).save(&tile_1001).unwrap();
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([220, 220, 220, 255])).save(&tile_1002).unwrap();
+
+    execute(&mut session, "textureSet.meshMap.import", &json!({"files": [{"path": tile_1001.to_str().unwrap()}, {"path": tile_1002.to_str().unwrap()}]}))
+        .unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+
+    let LayerKind::Fill(fill_a) = &session.doc.project.layers[&LayerId(set_a_fill)].kind else { panic!("expected fill on SetA") };
+    assert!(
+        matches!(fill_a.sources.get(&Channel::Roughness), Some(Source::ImageTiles { tiles, .. }) if tiles.contains_key(&1001) && tiles.contains_key(&1002)),
+        "owning set upgrades to ImageTiles: {:?}",
+        fill_a.sources.get(&Channel::Roughness)
+    );
+
+    let set_b_image = fill_image_name(&session, set_b_fill, Channel::Roughness).expect("other set keeps a single whole-atlas image reference").to_string();
+    assert!(session.doc.resources.contains_key(&set_b_image), "whole-atlas resource is stored for SetB");
+    assert!(session.images.contains_key(&set_b_image), "whole-atlas resource is decoded");
+    assert!(!session.is_baked_map_resource(&original), "file-backed slot is no longer a live baked map resource");
+
+    session.update();
+    let (width_a, height_a) = session.caches[0].size;
+    let left_a = session.caches[0].composite.value(Channel::Roughness, width_a / 4, height_a / 2)[0];
+    let right_a = session.caches[0].composite.value(Channel::Roughness, 3 * width_a / 4, height_a / 2)[0];
+    assert!((left_a - 40.0 / 255.0).abs() < 0.02, "SetA tile 1001 samples its imported file: {left_a}");
+    assert!((right_a - 220.0 / 255.0).abs() < 0.02, "SetA tile 1002 samples its imported file: {right_a}");
+
+    // SetB sits on tile 1003: reading the preserved whole-atlas resource gives real coverage across its tile
+    let (width_b, height_b) = session.caches[1].size;
+    let left_b = session.caches[1].composite.value(Channel::Roughness, width_b / 4, height_b / 2)[0];
+    let right_b = session.caches[1].composite.value(Channel::Roughness, 3 * width_b / 4, height_b / 2)[0];
+    assert!((left_b - 40.0 / 255.0).abs() < 0.02, "SetB left half reads whole atlas tile 1001: {left_b}");
+    assert!((right_b - 220.0 / 255.0).abs() < 0.02, "SetB right half reads whole atlas tile 1002: {right_b}");
+
+    execute(&mut session, "edit.undo", &Value::Null).unwrap();
+    assert_eq!(fill_image_name(&session, set_a_fill, Channel::Roughness), Some(original.as_str()));
+    assert_eq!(fill_image_name(&session, set_b_fill, Channel::Roughness), Some(original.as_str()));
+    assert!(session.is_baked_map_resource(&original));
+    assert!(session.doc.resources.is_empty());
+}
+
+#[test]
+fn reusing_a_shared_baked_buffer_keeps_the_current_slot_identity() {
+    let mut session = material_ball_session();
+    execute(&mut session, "textureSet.rename", &json!({"ts": 0, "name": "X"})).unwrap();
+    execute(&mut session, "textureSet.rename", &json!({"ts": 1, "name": "Y"})).unwrap();
+    execute(&mut session, "bake.run", &json!({"ts": 0, "resolution": 16, "maps": ["id"], "dilation": 0})).unwrap();
+
+    // Share the exact same baked Arc<Vec<f32>> buffer across both sets
+    let shared_baked = session.doc.baked[&0].clone();
+    session.doc.baked.insert(1, shared_baked);
+    session.doc.project.texture_sets[1].baked.insert(BakedMap::Id);
+    session.sync_images();
+    assert_eq!(session.baked_map_resource_name(0, BakedMap::Id), Some("X_id"));
+    assert_eq!(session.baked_map_resource_name(1, BakedMap::Id), Some("Y_id"));
+
+    // Renaming set 0 to `Y` gives set 0 `Y_id` (previously set 1's key) and shifts set 1 to `2_Y_id`
+    execute(&mut session, "textureSet.rename", &json!({"ts": 0, "name": "Y"})).unwrap();
+    assert_eq!(session.baked_map_resource_name(0, BakedMap::Id), Some("Y_id"));
+    assert_eq!(session.baked_map_resource_name(1, BakedMap::Id), Some("2_Y_id"));
+
+    let listed = execute(&mut session, "resource.list", &Value::Null).unwrap();
+    let by_name: std::collections::BTreeMap<&str, u64> =
+        listed.as_array().unwrap().iter().map(|entry| (entry["name"].as_str().unwrap(), entry["ts"].as_u64().unwrap())).collect();
+    assert_eq!(by_name.get("Y_id"), Some(&0));
+    assert_eq!(by_name.get("2_Y_id"), Some(&1));
+}
+
+#[test]
+fn tool_stencil_accepts_live_baked_images_from_decoded_store() {
+    let mut session = plane_session();
+    execute(&mut session, "bake.run", &json!({"resolution": 32, "maps": ["id"], "dilation": 0})).unwrap();
+    let baked = session.baked_map_resource_name(0, BakedMap::Id).unwrap().to_string();
+
+    execute(&mut session, "tool.stencil", &json!({"image": baked})).unwrap();
+    assert_eq!(session.tool.stencil.as_ref().map(|stencil| stencil.image.as_str()), Some(baked.as_str()));
+    assert!(!session.doc.resources.contains_key(&baked), "selecting a baked map stencil does not duplicate it into doc.resources");
+}
+
+#[test]
+fn smart_material_reserves_referenced_names_when_baked_names_converge() {
+    let mut source = material_ball_session();
+    execute(&mut source, "textureSet.rename", &json!({"ts": 0, "name": "Set/One"})).unwrap();
+    execute(&mut source, "textureSet.rename", &json!({"ts": 1, "name": "Set_One"})).unwrap();
+    execute(&mut source, "bake.run", &json!({"ts": "all", "resolution": 16, "maps": ["id"], "dilation": 0})).unwrap();
+    assert_eq!(source.baked_map_resource_name(0, BakedMap::Id), Some("Set/One_id"));
+    assert_eq!(source.baked_map_resource_name(1, BakedMap::Id), Some("Set_One_id"));
+
+    let slash_pixel = source.images["Set/One_id"].sample_nearest(0.5, 0.5);
+    let underscore_pixel = source.images["Set_One_id"].sample_nearest(0.5, 0.5);
+    assert_ne!(slash_pixel, underscore_pixel, "the two sets have distinct ID colors");
+
+    // Reference `Set/One_id` on BaseColor and `Set_One_id` on Emissive so `Set/One_id` is visited first
+    execute(&mut source, "textureSet.select", &json!({"ts": 0})).unwrap();
+    execute(&mut source, "textureSet.channels", &json!({"ts": 0, "add": ["emissive"]})).unwrap();
+    let layer = LayerId(execute(&mut source, "layer.add.fill", &Value::Null).unwrap()["layer"].as_u64().unwrap());
+    execute(&mut source, "layer.fill.set", &json!({"layer": layer.0, "channel": "baseColor", "image": "Set/One_id"})).unwrap();
+    execute(&mut source, "layer.fill.set", &json!({"layer": layer.0, "channel": "emissive", "image": "Set_One_id"})).unwrap();
+
+    let tcmat = source.smart_material_bytes(layer, "ConvergingNames").unwrap();
+
+    let mut fresh = plane_session();
+    execute(&mut fresh, "textureSet.channels", &json!({"ts": 0, "add": ["emissive"]})).unwrap();
+    let loaded = fresh.add_smart_material_bytes(&tcmat).unwrap();
+    let base_name = fill_image_name(&fresh, loaded.0, Channel::BaseColor).unwrap().to_string();
+    let emissive_name = fill_image_name(&fresh, loaded.0, Channel::Emissive).unwrap().to_string();
+    assert_ne!(base_name, emissive_name, "converging sanitized names must not share one resource");
+    assert_eq!(emissive_name, "Set_One_id");
+
+    let loaded_slash = fresh.images[&base_name].sample_nearest(0.5, 0.5);
+    let loaded_underscore = fresh.images[&emissive_name].sample_nearest(0.5, 0.5);
+    for channel in 0..3 {
+        assert!((loaded_slash[channel] - slash_pixel[channel]).abs() < 1e-3);
+        assert!((loaded_underscore[channel] - underscore_pixel[channel]).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn smart_material_save_rejects_baked_maps_wider_than_importer_limit() {
+    let mut session = plane_session();
+    let oversized_width = texturecraft_engine::formats::MAX_IMAGE_SIZE + 1;
+    let mut baked = texturecraft_engine::compose::BakedMaps::default();
+    baked.resolution = oversized_width;
+    baked.maps.insert(BakedMap::AmbientOcclusion, std::sync::Arc::new(vec![0.5; oversized_width as usize]));
+    session.doc.baked.insert(0, baked);
+    session.doc.project.texture_sets[0].baked.insert(BakedMap::AmbientOcclusion);
+    session.sync_images();
+
+    let map_name = session.baked_map_resource_name(0, BakedMap::AmbientOcclusion).unwrap().to_string();
+    let layer = LayerId(execute(&mut session, "layer.add.fill", &Value::Null).unwrap()["layer"].as_u64().unwrap());
+    execute(&mut session, "layer.fill.set", &json!({"layer": layer.0, "channel": "roughness", "image": map_name})).unwrap();
+
+    let error = session.smart_material_bytes(layer, "TooWide").unwrap_err().to_string();
+    assert!(error.contains(&map_name), "error must name the oversized map: {error}");
+    assert!(error.contains(&oversized_width.to_string()), "error must include the map width: {error}");
+}
+
+#[test]
+fn failed_edit_rollback_does_not_retarget_live_selections() {
+    let mut session = material_ball_session();
+    execute(&mut session, "textureSet.rename", &json!({"ts": 0, "name": "X"})).unwrap();
+    execute(&mut session, "textureSet.rename", &json!({"ts": 1, "name": "Y"})).unwrap();
+    execute(&mut session, "bake.run", &json!({"ts": "all", "resolution": 16, "maps": ["id"], "dilation": 0})).unwrap();
+    execute(&mut session, "viewport.view", &json!({"mode": "image", "image": "Y_id"})).unwrap();
+
+    let result: texturecraft_engine::Result<()> = session.edit("Failing rename", |session| {
+        session.doc.project.texture_sets[0].name = "Y".into();
+        Err(texturecraft_engine::EngineError::Other("rejected".into()))
+    });
+    assert!(result.is_err());
+    assert_eq!(session.view, texturecraft_engine::ViewMode::Image);
+    assert_eq!(session.view_image.as_deref(), Some("Y_id"), "rolled-back edit must leave the live selection on Y_id");
 }

@@ -934,11 +934,13 @@ impl Session {
 
     /// Put `before` back after an edit failed or panicked. The edit may have recomposited the
     /// discarded document (draining the dirty tiles) or cached path tiles from it, so mark what
-    /// differs between the two dirty again, as undo does.
+    /// differs between the two dirty again without retargeting live selections against the discarded document.
     fn restore_after_failed_edit(&mut self, before: Document) {
         let discarded = std::mem::replace(&mut self.doc, before);
         self.path_cache = None;
-        self.invalidate_changed(&discarded);
+        if let Err(error) = self.try_invalidate_changed_inner(&discarded, false) {
+            self.log.error("Texture set", error.to_string());
+        }
     }
 
     pub(crate) fn push_history(&mut self, label: &str, before: Document) {
@@ -1035,10 +1037,16 @@ impl Session {
 
     /// [`Session::invalidate_changed`] that returns the error when a rebuilt set's cache does not fit in memory
     pub(crate) fn try_invalidate_changed(&mut self, previous_document: &Document) -> Result<()> {
+        self.try_invalidate_changed_inner(previous_document, true)
+    }
+
+    fn try_invalidate_changed_inner(&mut self, previous_document: &Document, retarget_selections: bool) -> Result<()> {
         self.follow_uv_layouts(&previous_document.project)?;
         self.sync_caches()?;
         let (baked_removed_or_replaced, added_baked_names, changed_baked_names) = self.sync_baked_images();
-        self.follow_renamed_baked_resources(previous_document);
+        if retarget_selections {
+            self.follow_renamed_baked_resources(previous_document);
+        }
         if baked_removed_or_replaced && !self.view_image.as_ref().is_some_and(|name| self.doc.resources.contains_key(name)) {
             self.drop_missing_image_view();
         }
@@ -1048,7 +1056,8 @@ impl Session {
             self.path_cache = None;
         }
 
-        // Cached path pixels were painted with the mask images their paths name
+        // Committed paths keep their painted pixels as snapshots across rebakes and resource edits
+        // Drop the incremental path cache so the next path edit repaints against the updated mask image
         let resource_changed = |name: &str| {
             changed_baked_names.contains(name)
                 || match (previous_document.resources.get(name), self.doc.resources.get(name)) {

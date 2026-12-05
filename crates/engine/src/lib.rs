@@ -118,6 +118,7 @@ pub mod text_cmds;
 pub mod thumbs;
 mod tile_demand;
 mod tile_transform_params;
+mod tiled_replacement;
 mod tool_availability;
 pub use tile_demand::TileDemand;
 pub mod tool_cmds;

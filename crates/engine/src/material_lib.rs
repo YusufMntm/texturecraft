@@ -2,7 +2,7 @@
 //! (the `.tcraft` container holding a one-texture-set project), and added back above the
 //! selection in any project.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -118,16 +118,29 @@ impl Session {
             }
         }
 
-        // Snapshot referenced baked mesh maps as ordinary 16-bit PNG resources so the file stays self-contained
+        // Reserve every referenced name so an earlier sanitized baked map cannot take another referenced name
+        let mut reserved: HashSet<String> = resources.keys().cloned().chain(used.iter().cloned()).collect();
+        let mut processed = HashSet::new();
         let mut snapshot_renames = BTreeMap::new();
+        let image_limit = texturecraft_formats::MAX_IMAGE_SIZE;
         for name in used {
-            if resources.contains_key(&name) || snapshot_renames.contains_key(&name) {
+            if self.doc.resources.contains_key(&name) || !processed.insert(name.clone()) {
                 continue;
             }
+
+            if let Some(entry) = self.baked_images.get(&name)
+                && (entry.width > image_limit || entry.height > image_limit)
+            {
+                return Err(EngineError::Other(format!("baked map `{name}` is {}x{}, larger than the {image_limit}px image limit", entry.width, entry.height)));
+            }
+
             if let Some(png) = self.baked_map_png(&name)? {
                 let sanitized = texturecraft_formats::sanitize_resource_name(&name);
-                let saved_name = crate::resource_cmds::unique_resource_name(sanitized, |candidate| resources.contains_key(candidate));
+                let saved_name = crate::resource_cmds::unique_resource_name(sanitized, |candidate| {
+                    resources.contains_key(candidate) || (candidate != name && reserved.contains(candidate))
+                });
                 resources.insert(saved_name.clone(), Arc::new(png));
+                reserved.insert(saved_name.clone());
                 if saved_name != name {
                     snapshot_renames.insert(name, saved_name);
                 }

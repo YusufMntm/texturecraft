@@ -84,7 +84,8 @@ pub(crate) fn unique_resource_name(base: String, taken: impl Fn(&str) -> bool) -
 
         // An unusually long extension must leave room for the name itself
         let (stem, extension) = if extension.len() < available { (stem, extension) } else { (base.as_str(), "") };
-        let stem = &stem[..stem.len().min(available - extension.len())];
+        let stem_end = stem.floor_char_boundary(stem.len().min(available - extension.len()));
+        let stem = &stem[..stem_end];
         let name = format!("{discriminator}{stem}{extension}");
         if !taken(&name) {
             return name;
@@ -570,17 +571,22 @@ pub(crate) fn clear_references(project: &mut Project, is_removed: impl Fn(&str) 
     }
 }
 
-/// Replaces single-image `Source::Image` references with `Source::ImageTiles` when a UV-tiled baked map is replaced by per-tile imported resources
-pub(crate) fn replace_with_tiled_references(project: &mut Project, replacements: &BTreeMap<String, BTreeMap<u32, String>>) {
-    let upgrade = |source: &mut Source| {
-        if let Source::Image { name, normal_format } = source
-            && let Some(tiles) = replacements.get(name.as_str())
-        {
-            *source = Source::ImageTiles { tiles: tiles.clone(), normal_format: *normal_format };
-        }
-    };
+/// Replaces single-image `Source::Image` references in the owning texture set with `Source::ImageTiles` when a UV-tiled baked map is replaced by per-tile imported resources
+pub(crate) fn replace_with_tiled_references(project: &mut Project, replacements: &BTreeMap<String, crate::tiled_replacement::TiledReplacement>) {
+    let layer_sets: std::collections::HashMap<texturecraft_core::LayerId, usize> =
+        project.layers.keys().filter_map(|&id| project.locate(id).map(|(ts, _, _)| (id, ts))).collect();
 
-    for layer in project.layers.values_mut() {
+    for (&layer_id, layer) in &mut project.layers {
+        let Some(&texture_set) = layer_sets.get(&layer_id) else { continue };
+        let upgrade = |source: &mut Source| {
+            if let Source::Image { name, normal_format } = source
+                && let Some(replacement) = replacements.get(name.as_str())
+                && replacement.texture_set == texture_set
+            {
+                *source = Source::ImageTiles { tiles: replacement.tiles.clone(), normal_format: *normal_format };
+            }
+        };
+
         if let LayerKind::Fill(fill) = &mut layer.kind {
             for source in fill.sources.values_mut() {
                 upgrade(source);
@@ -616,7 +622,7 @@ pub(crate) fn rename_references(project: &mut texturecraft_core::Project, from: 
 }
 
 /// Every image resource a layer, mask effect, stored path or the environment of `project` uses
-fn project_images(project: &texturecraft_core::Project) -> Vec<String> {
+pub(crate) fn project_images(project: &texturecraft_core::Project) -> Vec<String> {
     let mut used = Vec::new();
     for set in &project.texture_sets {
         for root in &set.stack {

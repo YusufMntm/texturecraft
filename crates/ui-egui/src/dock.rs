@@ -1569,8 +1569,24 @@ mod image_menu_tests {
 
     use super::{TextureCraftApp, image_menu};
 
+    fn image_menu_harness_for(session: texturecraft_engine::Session) -> Harness<'static, (TextureCraftApp, Option<String>)> {
+        let creation_context = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let app = TextureCraftApp::new(&creation_context, session);
+
+        // Translated menu labels may need fonts this preview-cache test does not load
+        Harness::builder().with_size(egui::vec2(320.0, 400.0)).with_context_setup(crate::theme::install).allow_missing_glyphs().build_ui_state(
+            |ui, (app, picked)| {
+                if let Some(name) = image_menu(app, ui) {
+                    *picked = Some(name);
+                }
+            },
+            (app, None),
+        )
+    }
+
     fn image_menu_harness(image_count: usize) -> texturecraft_engine::Result<Harness<'static, (TextureCraftApp, Option<String>)>> {
-        let mut session = texturecraft_engine::sample_session(128, 16)?;
+        let mut session =
+            texturecraft_engine::Session::new_project("Image menu", texturecraft_engine::geom::primitives::plane(2.0, 1), "builtin:plane", None, 128)?;
 
         // The menu reads decoded images; fixture bytes are never imported or decoded
         for index in 0..image_count {
@@ -1580,18 +1596,7 @@ mod image_menu_tests {
             session.images.insert(name, Arc::new(image));
         }
 
-        let creation_context = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let app = TextureCraftApp::new(&creation_context, session);
-
-        // Translated menu labels may need fonts this preview-cache test does not load
-        Ok(Harness::builder().with_size(egui::vec2(320.0, 400.0)).with_context_setup(crate::theme::install).allow_missing_glyphs().build_ui_state(
-            |ui, (app, picked)| {
-                if let Some(name) = image_menu(app, ui) {
-                    *picked = Some(name);
-                }
-            },
-            (app, None),
-        ))
+        Ok(image_menu_harness_for(session))
     }
 
     fn preview_stats(context: &egui::Context) -> (usize, usize) {
@@ -1599,7 +1604,7 @@ mod image_menu_tests {
             .tex_manager()
             .read()
             .allocated()
-            .filter(|(_, metadata)| metadata.name.starts_with("res_"))
+            .filter(|(_, metadata)| metadata.name.starts_with("res_image-"))
             .fold((0, 0), |(count, bytes), (_, metadata)| (count + 1, bytes + metadata.bytes_used()))
     }
 
@@ -1615,7 +1620,7 @@ mod image_menu_tests {
         assert!(initial_previews < IMAGE_COUNT, "offscreen images must not be resampled: {initial_previews}");
 
         let initial_ids: Vec<_> =
-            harness.ctx.tex_manager().read().allocated().filter(|(_, metadata)| metadata.name.starts_with("res_")).map(|(id, _)| *id).collect();
+            harness.ctx.tex_manager().read().allocated().filter(|(_, metadata)| metadata.name.starts_with("res_image-")).map(|(id, _)| *id).collect();
         harness.run_steps(2);
 
         assert_eq!(preview_stats(&harness.ctx).0, initial_previews);
@@ -1631,6 +1636,19 @@ mod image_menu_tests {
         harness.run_steps(2);
 
         assert_eq!(harness.state().1.as_deref(), Some(last_name.as_str()));
+    }
+
+    #[test]
+    fn image_menu_lists_and_selects_baked_mesh_maps() {
+        let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = texturecraft_engine::sample_session(128, 16).unwrap();
+        let baked_name = session.image_resource_names().into_iter().next().expect("sample session exposes baked mesh maps");
+        let mut harness = image_menu_harness_for(session);
+
+        harness.get_by_label(&baked_name).click();
+        harness.run_steps(2);
+
+        assert_eq!(harness.state().1.as_deref(), Some(baked_name.as_str()));
     }
 }
 

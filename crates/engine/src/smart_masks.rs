@@ -256,13 +256,9 @@ impl Session {
             let before = s.doc.clone();
             let mut renames = BTreeMap::new();
             for (name, bytes) in &resources {
-                let mut taken = name.clone();
-                let mut number = 2;
-                while s.doc.resources.get(&taken).is_some_and(|have| have != bytes) || s.baked_images.contains_key(&taken) {
-                    let (stem, ext) = name.rsplit_once('.').map_or((name.as_str(), String::new()), |(stem, ext)| (stem, format!(".{ext}")));
-                    taken = format!("{stem}_{number}{ext}");
-                    number += 1;
-                }
+                let taken = crate::resource_cmds::unique_resource_name(name.clone(), |candidate| {
+                    s.doc.resources.get(candidate).is_some_and(|have| have != bytes) || s.baked_images.contains_key(candidate)
+                });
                 s.doc.resources.entry(taken.clone()).or_insert_with(|| bytes.clone());
                 if taken != *name {
                     renames.insert(name.clone(), taken);
