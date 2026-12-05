@@ -2515,12 +2515,16 @@ fn fields_of(
         .map(|&(id, place)| {
             let mask_margin = below_margin;
             let mask_effects = field_mask(id, place).map(|mask| mask.effects.as_slice()).unwrap_or_default();
-            let first_compare = mask_effects.iter().filter(|effect| effect.visible).position(|effect| effect.kind.reads_stack());
-            if let Some(first_compare) = first_compare {
-                widen(&mut below_margin, mask_effects, first_compare + 1..usize::MAX);
+            let first_self_compare = mask_effects.iter().filter(|effect| effect.visible).position(|effect| compares_this_layer(&effect.kind));
+            if let Some(first_self_compare) = first_self_compare {
+                widen(&mut below_margin, mask_effects, first_self_compare + 1..usize::MAX);
             }
 
             let content_margin = below_margin;
+            let first_compare = mask_effects.iter().filter(|effect| effect.visible).position(|effect| effect.kind.reads_stack());
+            if let Some(first_compare) = first_compare {
+                widen(&mut below_margin, mask_effects, first_compare + 1..first_self_compare.map_or(usize::MAX, |compare| compare + 1));
+            }
             if let Some(first_anchor) = mask_effects.iter().filter(|effect| effect.visible).position(|effect| effect.reads(None)) {
                 widen(&mut below_margin, mask_effects, first_anchor..first_compare.map_or(usize::MAX, |compare| compare + 1));
             }
@@ -2547,7 +2551,13 @@ fn fields_of(
 
         // A mask comparing its own layer needs that layer's filtered content first
         let compares_content = mask.is_some_and(|mask| mask.effects.iter().any(|effect| effect.visible && compares_this_layer(&effect.kind)));
+        let lighting_reach = base_color_lighting_reach(inp, layer, channels);
         if !compares_content {
+            // A Base Color lighting prefix reads this layer's own mask across its input region
+            let mask_margin = match lighting_reach {
+                Some((lit_tiles, lit_wrap)) => (mask_margin.0.max(content_margin.0.saturating_add(lit_tiles)), mask_margin.1 || content_margin.1 || lit_wrap),
+                None => mask_margin,
+            };
             insert_mask_field(inp, channels, (&mut out, whole.as_deref_mut()), (id, place), mask, tiles, mask_margin);
         }
 
@@ -2569,7 +2579,7 @@ fn fields_of(
                     if let Some(cached) = whole.as_deref().and_then(|whole| whole.field(&key)) {
                         out.insert(key, cached);
                     } else {
-                        let channel_margin = content_channel_margin(inp, layer, channels, *channel, content_margin);
+                        let channel_margin = content_channel_margin(inp, layer, channels, *channel, content_margin, lighting_reach);
                         if let Some(filtered) =
                             field(inp, channels, (&out, whole.as_deref_mut()), (id, place), (key, Job::Content(*channel)), tiles, channel_margin)
                         {
@@ -2588,9 +2598,50 @@ fn fields_of(
     out
 }
 
-/// Reader margin for `channel` on `layer`: `margin`, widened on Height by any Height To Normal stage
-/// (and Normal filters above it) that samples this layer's Height field.
-fn content_channel_margin(inp: &EvaluationInputs, layer: &Layer, channels: &[Channel], channel: Channel, mut margin: (u32, bool)) -> (u32, bool) {
+/// Input reach and wrap that `layer`'s Base Color lighting prefix needs from the layer's own mask
+/// and other material channels, or `None` when no Base Color neighbourhood stage runs after lighting.
+fn base_color_lighting_reach(inp: &EvaluationInputs, layer: &Layer, channels: &[Channel]) -> Option<(u32, bool)> {
+    if layer.is_group()
+        || !channels.contains(&Channel::BaseColor)
+        || !layer.blend(Channel::BaseColor).is_some_and(|blend| blend.mode != BlendMode::Disable && blend.opacity > 0.0)
+    {
+        return None;
+    }
+
+    let first_light = layer.content_effects.iter().filter(|effect| effect.visible).position(|effect| lights_material(&effect.kind))?;
+    let mut reach = (0u32, false);
+    let mut has_stage = false;
+    for (index, radius, op) in
+        neighbourhood_filters(&layer.content_effects, inp.tile_res(), Some(Channel::BaseColor)).filter(|(index, _, _)| *index > first_light)
+    {
+        let extent = filter_extent(radius, op, inp).1;
+        reach.0 = reach.0.saturating_add(extent.div_ceil(TILE));
+        reach.1 |= wraps(&layer.content_effects, index);
+        has_stage = true;
+    }
+
+    has_stage.then_some(reach)
+}
+
+/// Reader margin for `channel` on `layer`: `margin`, widened on enabled non-Base Color channels by
+/// any Base Color lighting prefix's input reach, and on Height by any Height To Normal stage (and
+/// Normal filters above it) that samples this layer's Height field.
+fn content_channel_margin(
+    inp: &EvaluationInputs,
+    layer: &Layer,
+    channels: &[Channel],
+    channel: Channel,
+    mut margin: (u32, bool),
+    lighting_reach: Option<(u32, bool)>,
+) -> (u32, bool) {
+    if channel != Channel::BaseColor
+        && let Some((lit_tiles, lit_wrap)) = lighting_reach
+        && layer.blend(channel).is_some_and(|blend| blend.mode != BlendMode::Disable && blend.opacity > 0.0)
+    {
+        margin.0 = margin.0.saturating_add(lit_tiles);
+        margin.1 |= lit_wrap;
+    }
+
     if channel != Channel::Height || !channels.contains(&Channel::Normal) || !layer.channels.contains_key(&Channel::Normal) {
         return margin;
     }
@@ -9596,5 +9647,162 @@ soft {soft:?}"
         chained.insert_layer(0, layer, None, false).unwrap();
 
         run_case(&chained, "chained 3D Blur + 2D Blur");
+    }
+
+    #[test]
+    fn lighting_before_base_color_blur_3d_expands_own_mask_field_for_single_tile() {
+        let res = TILE * 3;
+        let mesh = primitives::plane(1.0, 1);
+        let gbuf = UvGBuffer::new(&mesh, 0, res, res);
+        let mut project = Project::new("blur3d_lit_mask", "");
+        project.texture_sets.push(TextureSet::new("Plane", 0, res));
+
+        let layer_id = project.alloc_id();
+        let mut fill = Fill::default();
+        fill.sources.insert(Channel::BaseColor, Source::Uniform([1.0, 1.0, 1.0]));
+        fill.sources.insert(Channel::Metallic, Source::Uniform([1.0; 3]));
+        let mut layer = Layer::new(layer_id, "Metal", LayerKind::Fill(fill), &[Channel::BaseColor, Channel::Metallic]);
+
+        // White mask with Edge Detect then Invert stays white everywhere; skipping Edge Detect turns it black
+        let mut mask = Mask::new(MaskBackground::White);
+        let edge_id = project.alloc_id();
+        mask.effects.push(Effect::new(edge_id, EffectKind::Filter(Filter::EdgeDetect { width: 8.0 })));
+        let invert_id = project.alloc_id();
+        mask.effects.push(Effect::new(invert_id, EffectKind::Filter(Filter::Invert)));
+        layer.mask = Some(mask);
+
+        let validate_id = project.alloc_id();
+        layer.content_effects.push(Effect::new(validate_id, EffectKind::Filter(Filter::PbrValidate(PbrValidate::LIBRARY))));
+        let blur_id = project.alloc_id();
+        layer.content_effects.push(Effect::new(blur_id, EffectKind::Filter(Filter::Blur3d(Blur3d { radius: 0.45, quality: 0.5 }))));
+        project.insert_layer(0, layer, None, false).unwrap();
+
+        let pixels = PixelStore::default();
+        let baked = BakedMaps::default();
+        let images = ImageStore::default();
+        let inputs = Inputs {
+            project: &project,
+            ts: 0,
+            mesh: &mesh,
+            gbuf: &gbuf,
+            pixels: &pixels,
+            baked: &baked,
+            block_scales: project.texture_sets[0].block_scales(),
+            preview: None,
+            images: &images,
+            bounds: mesh.bounds(),
+        };
+        let channels = project.texture_sets[0].channel_list();
+
+        let mut whole = Composite::new(&channels, res);
+        composite_tiles(&inputs, &mut whole, &all_tiles(res, res));
+
+        let mut single = Composite::new(&channels, res);
+        composite_tiles(&inputs, &mut single, &[(0, 0)]);
+
+        for y in 0..TILE {
+            for x in 0..TILE {
+                let single_color = single.value(Channel::BaseColor, x, y);
+                let whole_color = whole.value(Channel::BaseColor, x, y);
+                assert_eq!(single_color, whole_color, "single-tile BaseColor must match whole-set at ({x}, {y})");
+                assert!(single_color.iter().all(|&component| component > 0.99), "white mask must stay valid white at ({x}, {y}): {single_color:?}");
+            }
+        }
+
+        // Without lighting before BaseColor Blur3d, the mask field stays narrow on a single-tile update
+        let mut unlit = project.clone();
+        unlit.layer_mut(layer_id).unwrap().content_effects.retain(|effect| effect.id != validate_id);
+        let unlit_inputs = Inputs { project: &unlit, ..inputs };
+        let fields = neighbourhood_fields(&unlit_inputs, &channels, &[(0, 0)]);
+        let mask_field = fields.get(&FieldKey::mask(layer_id, ContentsOffset::NONE)).expect("mask field present");
+        assert!(mask_field.w < res && mask_field.h < res, "unlit mask field must stay narrow: {}x{}", mask_field.w, mask_field.h);
+    }
+
+    #[test]
+    fn lighting_before_base_color_blur_3d_expands_material_channel_fields_for_single_tile() {
+        let res = TILE * 2;
+        let mesh = primitives::plane(1.0, 1);
+        let gbuf = UvGBuffer::new(&mesh, 0, res, res);
+        let mut project = Project::new("blur3d_lit_material", "");
+        project.texture_sets.push(TextureSet::new("Plane", 0, res));
+
+        let layer_id = project.alloc_id();
+        let mut layer = Layer::new(layer_id, "Metal", LayerKind::Paint, &[Channel::BaseColor, Channel::Metallic]);
+        let disabled = ChannelBlend { mode: BlendMode::Disable, opacity: 1.0 };
+
+        let metal_blur_id = project.alloc_id();
+        let mut metal_blur = Effect::new(metal_blur_id, EffectKind::Filter(Filter::Blur3d(Blur3d { radius: 0.35, quality: 0.5 })));
+        metal_blur.channel_blends.insert(Channel::BaseColor, disabled);
+        layer.content_effects.push(metal_blur);
+
+        let validate_id = project.alloc_id();
+        layer.content_effects.push(Effect::new(validate_id, EffectKind::Filter(Filter::PbrValidate(PbrValidate::LIBRARY))));
+
+        let color_blur_id = project.alloc_id();
+        let mut color_blur = Effect::new(color_blur_id, EffectKind::Filter(Filter::Blur3d(Blur3d { radius: 0.35, quality: 0.5 })));
+        color_blur.channel_blends.insert(Channel::Metallic, disabled);
+        layer.content_effects.push(color_blur);
+        project.insert_layer(0, layer, None, false).unwrap();
+
+        // A narrow non-metal strip in tile (1, 0) blurs above the metal threshold under Metallic Blur3d
+        let mut pixels = PixelStore::default();
+        let mut base_color = TileImage::new(res, res, 4);
+        let mut metallic = TileImage::new(res, res, 2);
+        for y in 0..res {
+            for x in 0..res {
+                base_color.set(x, y, &[u16::MAX, u16::MAX, u16::MAX, u16::MAX]);
+                let metal = if (TILE..TILE + 12).contains(&x) && y < TILE { 0.0 } else { 1.0 };
+                metallic.set(x, y, &[to_u16(metal), u16::MAX]);
+            }
+        }
+        pixels.layers.insert((layer_id, Channel::BaseColor), base_color);
+        pixels.layers.insert((layer_id, Channel::Metallic), metallic);
+
+        let baked = BakedMaps::default();
+        let images = ImageStore::default();
+        let inputs = Inputs {
+            project: &project,
+            ts: 0,
+            mesh: &mesh,
+            gbuf: &gbuf,
+            pixels: &pixels,
+            baked: &baked,
+            block_scales: project.texture_sets[0].block_scales(),
+            preview: None,
+            images: &images,
+            bounds: mesh.bounds(),
+        };
+        let channels = project.texture_sets[0].channel_list();
+
+        let mut whole = Composite::new(&channels, res);
+        composite_tiles(&inputs, &mut whole, &all_tiles(res, res));
+
+        let mut single = Composite::new(&channels, res);
+        composite_tiles(&inputs, &mut single, &[(0, 0)]);
+
+        for y in 0..TILE {
+            for x in 0..TILE {
+                let single_color = single.value(Channel::BaseColor, x, y);
+                let whole_color = whole.value(Channel::BaseColor, x, y);
+                assert_eq!(single_color, whole_color, "single-tile BaseColor must match whole-set at ({x}, {y})");
+                assert_eq!(
+                    single.value(Channel::Metallic, x, y),
+                    whole.value(Channel::Metallic, x, y),
+                    "single-tile Metallic must match whole-set at ({x}, {y})"
+                );
+                assert!(single_color.iter().all(|&component| component > 0.99), "blurred Metallic must stay valid white at ({x}, {y}): {single_color:?}");
+            }
+        }
+
+        // Without lighting before BaseColor Blur3d, Metallic's field stays narrow to the requested tile
+        let mut unlit = project.clone();
+        unlit.layer_mut(layer_id).unwrap().content_effects.retain(|effect| effect.id != validate_id);
+        let unlit_inputs = Inputs { project: &unlit, ..inputs };
+        let projectors = ProjectorDepthCache::default();
+        let mut eval_inputs = EvaluationInputs::new(&unlit_inputs, &projectors);
+        eval_inputs.whole_set_output = false;
+        let fields = evaluation_fields(&eval_inputs, &channels, &[(0, 0)]);
+        let metallic_field = fields.get(&FieldKey::content(layer_id, Channel::Metallic, ContentsOffset::NONE)).expect("metallic field present");
+        assert_eq!((metallic_field.w, metallic_field.h), (TILE, TILE), "unlit Metallic field must stay narrow");
     }
 }
