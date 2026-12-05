@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
-use texturecraft_engine::core::Channel;
+use texturecraft_engine::core::{Channel, LayerId, MAX_RESOLUTION};
+use texturecraft_engine::geom::glam::Vec2;
 use texturecraft_engine::geom::primitives;
 use texturecraft_engine::{Session, ViewMode, execute};
 
@@ -155,4 +156,116 @@ fn switching_texture_sets_drops_an_absent_channel_view_and_keeps_a_present_one()
     execute(&mut s, "layer.select", &json!({"layers": [layer_2.0]})).unwrap();
     assert_eq!(s.ts(), 2);
     assert_eq!(s.view, ViewMode::Material);
+}
+
+#[test]
+fn picking_a_layer_in_a_set_without_the_viewed_channel_returns_to_material_and_succeeds() {
+    let shifted_sphere = |offset_x: f32| {
+        let mut mesh = primitives::sphere(0.8, 32, 16);
+        for position in &mut mesh.positions {
+            position.x += offset_x;
+        }
+        mesh
+    };
+    let mut mesh = shifted_sphere(-2.5);
+    mesh.append(&shifted_sphere(0.0));
+    mesh.append(&shifted_sphere(2.5));
+    let mut s = Session::new_project("t", mesh, "three-spheres", None, 128).unwrap();
+    assert_eq!(s.set_count(), 3);
+    s.viewport = Vec2::splat(400.0);
+    s.camera.yaw = 0.0;
+    s.camera.pitch = 0.0;
+
+    // Sets 0 and 1 have User0; set 2 does not
+    for ts in [0, 1] {
+        execute(&mut s, "textureSet.channel.add", &json!({"ts": ts, "channel": "user0"})).unwrap();
+    }
+    let add_fill = |s: &mut Session, ts: usize, color: [f32; 3]| -> LayerId {
+        execute(s, "textureSet.select", &json!({"ts": ts})).unwrap();
+        let reply = execute(s, "layer.add.fill", &json!({"color": color})).unwrap();
+        LayerId(reply["layer"].as_u64().unwrap())
+    };
+    let _fill_0 = add_fill(&mut s, 0, [0.8, 0.2, 0.2]);
+    let fill_1 = add_fill(&mut s, 1, [0.2, 0.8, 0.2]);
+    let fill_2 = add_fill(&mut s, 2, [0.2, 0.2, 0.8]);
+    s.update();
+
+    let hit_point = |target_ts: usize| {
+        (0..400)
+            .step_by(8)
+            .flat_map(|y| (0..400).step_by(8).map(move |x| Vec2::new(x as f32, y as f32)))
+            .find(|&point| {
+                s.texel_under(point, s.viewport).is_some_and(|(ts, (x, y))| {
+                    let gbuf = &s.caches[ts].gbuf;
+                    ts == target_ts && gbuf.surface(&s.mesh, (y * gbuf.width + x) as usize).is_some()
+                })
+            })
+            .expect("a covered texel of the target texture set")
+    };
+    let point_1 = hit_point(1);
+    let point_2 = hit_point(2);
+
+    // Picking into set 1 (which has User0) keeps the User0 view
+    execute(&mut s, "textureSet.select", &json!({"ts": 0})).unwrap();
+    execute(&mut s, "viewport.view", &json!({"mode": "user0"})).unwrap();
+    let picked_1 = execute(&mut s, "layer.pickAt", &json!({"x": point_1.x, "y": point_1.y})).unwrap();
+    assert_eq!(picked_1["layer"].as_u64(), Some(fill_1.0));
+    assert_eq!(s.ts(), 1);
+    assert_eq!(s.selected_layer(), Some(fill_1));
+    assert_eq!(s.view, ViewMode::Channel(Channel::User0));
+
+    // Picking into set 2 (which lacks User0) falls back to Material and succeeds
+    let listed_2 = execute(&mut s, "layer.layersAt", &json!({"x": point_2.x, "y": point_2.y})).unwrap();
+    assert_eq!(listed_2["layers"][0]["layer"].as_u64(), Some(fill_2.0));
+    let picked_2 = execute(&mut s, "layer.pickAt", &json!({"x": point_2.x, "y": point_2.y})).unwrap();
+    assert_eq!(picked_2["layer"].as_u64(), Some(fill_2.0));
+    assert_eq!(s.ts(), 2);
+    assert_eq!(s.selected_layer(), Some(fill_2));
+    assert_eq!(s.view, ViewMode::Material);
+
+    // A failed cross-set pick into set 2 leaves the active set and channel view unchanged
+    execute(&mut s, "textureSet.select", &json!({"ts": 0})).unwrap();
+    execute(&mut s, "viewport.view", &json!({"mode": "user0"})).unwrap();
+    let rejected = execute(&mut s, "layer.pickAt", &json!({"x": point_2.x, "y": point_2.y, "layer": fill_1.0}));
+    assert!(rejected.is_err());
+    assert_eq!(s.ts(), 0);
+    assert_eq!(s.view, ViewMode::Channel(Channel::User0));
+}
+
+#[test]
+fn channel_view_rgba_accepts_uv_atlas_extents_above_max_resolution() {
+    let mut mesh = primitives::plane(2.0, 1);
+    mesh.append(&primitives::plane(2.0, 1));
+    let mut s = Session::new_project("t", mesh, "two-planes", None, 128).unwrap();
+    assert_eq!(s.set_count(), 2);
+
+    execute(&mut s, "textureSet.channel.add", &json!({"ts": 0, "channel": "user0"})).unwrap();
+    execute(&mut s, "tool.material", &json!({"channel": "user0", "solo": true, "value": 0.8})).unwrap();
+    execute(&mut s, "tool.brush", &json!({"size": 40, "hardness": 100, "flow": 100})).unwrap();
+    execute(&mut s, "tool.strokeUv", &json!({"points": [[0.5, 0.5]]})).unwrap();
+    s.update();
+
+    let set = &mut s.doc.project.texture_sets[0];
+    set.set_size(MAX_RESOLUTION, 64);
+    set.uv_tiles = vec![1001, 1002];
+    let extent = set.size();
+    assert!(extent.0 > MAX_RESOLUTION);
+
+    let atlas = s.channel_view_rgba(0, Channel::User0, extent).expect("a legal two-block atlas still has a channel view");
+    assert_eq!(atlas.len(), extent.0 as usize * extent.1 as usize * 4);
+    let center = ((extent.1 / 2 * extent.0 + extent.0 / 2) * 4) as usize;
+    assert!(
+        atlas[center] > 180 && atlas[center] == atlas[center + 1] && atlas[center + 1] == atlas[center + 2],
+        "painted gray: {:?}",
+        &atlas[center..center + 4]
+    );
+    assert_eq!(atlas[center + 3], 255);
+    assert_eq!(&atlas[0..4], &[0, 0, 0, 255]);
+
+    // Extents beyond the requested set's own size (or zero) are still rejected
+    assert!(s.channel_view_rgba(0, Channel::User0, (extent.0 + 1, extent.1)).is_none());
+    assert!(s.channel_view_rgba(0, Channel::User0, (extent.0, extent.1 + 1)).is_none());
+    assert!(s.channel_view_rgba(1, Channel::User0, extent).is_none(), "another set's smaller size caps its own view");
+    assert!(s.channel_view_rgba(0, Channel::User0, (0, extent.1)).is_none());
+    assert!(s.channel_view_rgba(0, Channel::User0, (extent.0, 0)).is_none());
 }

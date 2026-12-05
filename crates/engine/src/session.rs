@@ -1232,15 +1232,21 @@ impl Session {
         Ok(())
     }
 
+    /// The view reconciled against texture set `ts`: an unshaded channel view absent from `ts`
+    /// falls back to the material view.
+    pub(crate) fn view_for_set(&self, ts: usize) -> ViewMode {
+        match self.view {
+            ViewMode::Channel(channel) if !channel.is_shaded() && !self.doc.project.texture_sets.get(ts).is_some_and(|set| set.has_channel(channel)) => {
+                ViewMode::Material
+            }
+            view => view,
+        }
+    }
+
     /// Return to the material view when the viewed unshaded channel is no longer in the active
     /// texture set (the set whose composite the channel view shows).
     pub(crate) fn drop_missing_channel_view(&mut self) {
-        if let ViewMode::Channel(channel) = self.view
-            && !channel.is_shaded()
-            && !self.doc.project.texture_sets.get(self.ts()).is_some_and(|set| set.has_channel(channel))
-        {
-            self.view = ViewMode::Material;
-        }
+        self.view = self.view_for_set(self.ts());
     }
 
     /// Whether a point edit, an uncommitted path preview, or a document edit can be undone
@@ -1785,13 +1791,20 @@ impl Session {
         use rayon::prelude::*;
 
         let (columns, rows) = extent;
-        if columns == 0 || rows == 0 || columns > texturecraft_core::MAX_RESOLUTION || rows > texturecraft_core::MAX_RESOLUTION {
+        if columns == 0 || rows == 0 {
             return None;
         }
 
+        let set = self.doc.project.texture_sets.get(texture_set)?;
         let cache = self.caches.get(texture_set)?;
         let (width, height) = cache.size;
         if width == 0 || height == 0 {
+            return None;
+        }
+
+        // A legal UV atlas can be wider or taller than a single block
+        let (set_width, set_height) = set.size();
+        if columns.max(rows) > texturecraft_core::MAX_RESOLUTION && (columns > set_width || rows > set_height) {
             return None;
         }
 
