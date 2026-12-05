@@ -136,8 +136,16 @@ fn channels(app: &mut TextureCraftApp, sheet: &mut PropertySheet<'_>, ts: usize,
             Some(ChannelRowAction::Format(picked)) => {
                 app.run("textureSet.channel.format", json!({"ts": ts, "channel": channel.id(), "format": picked.label()}));
             }
-            Some(ChannelRowAction::Rename(name)) => {
-                app.run("textureSet.renameChannel", json!({"ts": ts, "channel": channel.id(), "name": name}));
+            Some(ChannelRowAction::Rename { draft, return_focus }) => {
+                if app.run("textureSet.renameChannel", json!({"ts": ts, "channel": channel.id(), "name": draft.trim()})).is_some() {
+                    if let Some(id) = return_focus {
+                        sheet.ui.ctx().memory_mut(|memory| memory.request_focus(id));
+                    }
+                } else {
+                    // Keep the rejected draft open and focused so the user can edit and retry
+                    edit = Some(ChannelNameEdit::start(owner, ts, channel, draft));
+                    sheet.ui.ctx().request_repaint();
+                }
             }
             Some(ChannelRowAction::ResetName) => {
                 app.run("textureSet.renameChannel", json!({"ts": ts, "channel": channel.id(), "reset": true}));
@@ -256,14 +264,19 @@ fn channel_row(
             let field = Rect::from_min_max(pos2(rect.left() - EDIT_TEXT_X, rect.top() + EDIT_FIELD_INSET), pos2(field_right, rect.bottom() - EDIT_FIELD_INSET));
             // A × click resolved in the same frame as the editor's focus loss keeps the removal
             let submitted = channel_edit_field(ui, edit, field, name_id, channel).filter(|_| !matches!(action, Some(ChannelRowAction::Remove)));
-            if let Some(submitted) = submitted {
-                let trimmed = submitted.trim();
+            if let Some((draft, return_focus)) = submitted {
+                let trimmed = draft.trim();
                 if trimmed.is_empty() {
                     if set.custom_channel_name(channel).is_some() {
                         action = Some(ChannelRowAction::ResetName);
                     }
+                    if let Some(id) = return_focus {
+                        ui.memory_mut(|memory| memory.request_focus(id));
+                    }
                 } else if trimmed != set.channel_name(channel) {
-                    action = Some(ChannelRowAction::Rename(trimmed.to_owned()));
+                    action = Some(ChannelRowAction::Rename { draft, return_focus });
+                } else if let Some(id) = return_focus {
+                    ui.memory_mut(|memory| memory.request_focus(id));
                 }
             }
         } else {
@@ -319,8 +332,14 @@ fn channel_row(
     })
 }
 
-/// Inline text field for renaming a user channel: Enter or clicking away returns the text, Escape drops it
-fn channel_edit_field(ui: &mut Ui, edit: &mut Option<ChannelNameEdit>, rect: Rect, return_to: egui::Id, channel: Channel) -> Option<String> {
+/// Inline text field for renaming a user channel: Enter or clicking away returns the draft and optional focus target, Escape drops it
+fn channel_edit_field(
+    ui: &mut Ui,
+    edit: &mut Option<ChannelNameEdit>,
+    rect: Rect,
+    return_to: egui::Id,
+    channel: Channel,
+) -> Option<(String, Option<egui::Id>)> {
     let active = edit.as_mut()?;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     let font = FontId::proportional(CHANNEL_TEXT_SIZE);
@@ -342,10 +361,12 @@ fn channel_edit_field(ui: &mut Ui, edit: &mut Option<ChannelNameEdit>, rect: Rec
     };
     let entered = raw_key(egui::Key::Enter);
     let escaped = raw_key(egui::Key::Escape);
-    if entered || escaped {
+    if escaped {
         ui.memory_mut(|memory| memory.request_focus(return_to));
+        return None;
     }
-    (!escaped).then_some(finished.text)
+
+    Some((finished.text, entered.then_some(return_to)))
 }
 
 /// Right-click (and Shift+F10 / Menu key) menu for a user channel row: Some(true) = Rename, Some(false) = Reset Name
@@ -718,5 +739,55 @@ mod tests {
         harness.run_steps(4);
         assert!(harness.query_by_role_and_label(egui::Role::CheckBox, "User0").is_none(), "the window closed");
         assert_eq!(harness.state().session.doc.project.texture_sets[0].has_channel(Channel::User0), had, "nothing was applied");
+    }
+
+    #[test]
+    fn a_refused_user_channel_rename_keeps_the_draft_until_valid() {
+        let mut harness = harness("material_ball");
+        harness.state_mut().run("textureSet.channel.add", json!({"ts": 0, "channel": "user0"}));
+        harness.run_steps(3);
+
+        // Open the inline editor for User0 and push it one character past the engine's 128-character limit
+        click(&mut harness, egui::Role::ListItem, "User0");
+        harness.key_press(egui::Key::F2);
+        harness.run_steps(3);
+        harness.event(egui::Event::Text("a".repeat(124)));
+        harness.run_steps(1);
+        let too_long = harness.get_by_role_and_label(egui::Role::TextInput, "Rename User0").accesskit_node().value().unwrap();
+        assert_eq!(too_long.chars().count(), 129);
+
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+
+        assert!(harness.state().session.doc.project.texture_sets[0].custom_channel_name(Channel::User0).is_none());
+        assert!(harness.state().toasts.iter().any(|toast| toast.error), "the engine error is shown");
+        let field = harness.get_by_role_and_label(egui::Role::TextInput, "Rename User0");
+        assert_eq!(field.accesskit_node().value().as_deref(), Some(too_long.as_str()), "the rejected draft stays in the open editor");
+
+        // Clicking away while the name is still too long also keeps the draft open and focused
+        click(&mut harness, egui::Role::TextInput, "Description");
+        let field = harness.get_by_role_and_label(egui::Role::TextInput, "Rename User0");
+        assert_eq!(field.accesskit_node().value().as_deref(), Some(too_long.as_str()), "click-away keeps the rejected draft");
+
+        // The editor regained focus, so shortening by one character and pressing Enter commits the rename
+        harness.key_press(egui::Key::Backspace);
+        harness.run_steps(1);
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+
+        assert!(harness.query_by_role_and_label(egui::Role::TextInput, "Rename User0").is_none(), "a valid rename closes the editor");
+        let expected = &too_long[..too_long.len() - 1];
+        assert_eq!(harness.state().session.doc.project.texture_sets[0].custom_channel_name(Channel::User0), Some(expected));
+
+        // Escape still drops a draft without changing the saved name
+        harness.key_press(egui::Key::F2);
+        harness.run_steps(3);
+        harness.event(egui::Event::Text("z".into()));
+        harness.run_steps(1);
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(3);
+
+        assert!(harness.query_by_role_and_label(egui::Role::TextInput, "Rename User0").is_none(), "Escape closes the editor");
+        assert_eq!(harness.state().session.doc.project.texture_sets[0].custom_channel_name(Channel::User0), Some(expected));
     }
 }

@@ -5,7 +5,7 @@ use texturecraft_engine::core::ChannelFormat;
 /// Action emitted by a single channel row in Texture Set Settings
 pub(crate) enum ChannelRowAction {
     Format(ChannelFormat),
-    Rename(String),
+    Rename { draft: String, return_focus: Option<egui::Id> },
     ResetName,
     Remove,
 }
