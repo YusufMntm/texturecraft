@@ -106,11 +106,37 @@ impl Session {
     }
 
     /// The smart material file holding `mini` (a document from [`one_set_document`]) and the images layer `root` of it uses.
-    pub(crate) fn file_bytes(&self, mini: Document, root: LayerId) -> Result<Vec<u8>> {
+    pub(crate) fn file_bytes(&self, mut mini: Document, root: LayerId) -> Result<Vec<u8>> {
         let mut reservation = texturecraft_formats::RamReservation::for_save().map_err(fe)?;
         let mut used = Vec::new();
         images_used(&mini.project, root, &mut used, 0);
-        let resources = used.into_iter().filter_map(|name| self.doc.resources.get(&name).map(|bytes| (name, Arc::clone(bytes)))).collect();
+
+        let mut resources: BTreeMap<String, Arc<Vec<u8>>> = BTreeMap::new();
+        for name in &used {
+            if let Some(bytes) = self.doc.resources.get(name) {
+                resources.entry(name.clone()).or_insert_with(|| Arc::clone(bytes));
+            }
+        }
+
+        // Snapshot referenced baked mesh maps as ordinary 16-bit PNG resources so the file stays self-contained
+        let mut snapshot_renames = BTreeMap::new();
+        for name in used {
+            if resources.contains_key(&name) || snapshot_renames.contains_key(&name) {
+                continue;
+            }
+            if let Some(png) = self.baked_map_png(&name)? {
+                let sanitized = texturecraft_formats::sanitize_resource_name(&name);
+                let saved_name = crate::resource_cmds::unique_resource_name(sanitized, |candidate| resources.contains_key(candidate));
+                resources.insert(saved_name.clone(), Arc::new(png));
+                if saved_name != name {
+                    snapshot_renames.insert(name, saved_name);
+                }
+            }
+        }
+
+        if !snapshot_renames.is_empty() {
+            crate::resource_cmds::rename_references_with(&mut mini.project, |name| snapshot_renames.get(name).map(String::as_str));
+        }
 
         let snapshot = texturecraft_formats::ProjectFile::<Arc<Vec<u8>>> {
             project: mini.project,

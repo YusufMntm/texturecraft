@@ -1,11 +1,12 @@
 //! Image resources: import (PNG, JPEG, TGA, TIFF, BMP, WEBP, EXR, HDR), list, remove, and use as
 //! fill sources.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use texturecraft_compose::ImageRes;
-use texturecraft_core::{Channel, Fill, Layer, LayerKind, Source};
+use texturecraft_core::{Channel, DisplaySettings, Effect, EffectKind, Fill, KindControls, Layer, LayerKind, Project, Source};
 use texturecraft_formats::{MAX_RESOURCE_NAME_LEN, sanitize_resource_name};
 
 use crate::commands::{CommandSpec, always, bad, channel_param, strp};
@@ -376,11 +377,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let path = strp(p, "path").ok_or_else(|| bad(command, "`path` is required"))?;
     let bytes: std::borrow::Cow<'_, [u8]> = if let Some(bytes) = s.doc.resources.get(name) {
         std::borrow::Cow::Borrowed(bytes.as_slice())
-    } else if let Some(entry) = s.baked_images.get(name) {
-        let baked = s.doc.baked.get(&entry.texture_set).ok_or_else(|| bad(command, format!("no resource `{name}`")))?;
-        let data = baked.maps.get(&entry.map).ok_or_else(|| bad(command, format!("no resource `{name}`")))?;
-        let png = texturecraft_formats::mcmat::mesh_map_png(baked.resolution, entry.map.components(), data)
-            .map_err(|error| bad(command, format!("cannot encode {name}: {error}")))?;
+    } else if let Some(png) = s.baked_map_png(name).map_err(|error| bad(command, error.to_string()))? {
         std::borrow::Cow::Owned(png)
     } else {
         return Err(bad(command, format!("no resource `{name}`")));
@@ -461,29 +458,155 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "name": to }))
 }
 
+/// Points every image reference inside `effect` (sources, Tile Generator inputs, filter inputs, color selection ID map, and stored paths) at its replacement
+pub(crate) fn rename_effect_images<'a>(effect: &mut Effect, remap: &impl Fn(&str) -> Option<&'a str>) {
+    crate::path_tool::rename_path_images(&mut effect.kind, remap);
+    for image in effect.images_mut() {
+        if let Some(next) = remap(image.as_str()) {
+            *image = next.to_owned();
+        }
+    }
+}
+
 /// Points every layer, effect, stored path and the environment that read an image mapped by `remap` at its replacement, in one pass
-pub(crate) fn rename_references_with<'a>(project: &mut texturecraft_core::Project, remap: impl Fn(&str) -> Option<&'a str>) {
+pub(crate) fn rename_references_with<'a>(project: &mut Project, remap: impl Fn(&str) -> Option<&'a str>) {
     for layer in project.layers.values_mut() {
-        let fill_images: Vec<&mut String> = match &mut layer.kind {
-            LayerKind::Fill(fill) => fill.images_mut().collect(),
-            _ => Vec::new(),
-        };
-        let effects = layer.mask.iter_mut().flat_map(|mask| mask.effects.iter_mut()).chain(&mut layer.content_effects);
-        let mut images = fill_images;
-        for effect in effects {
-            crate::path_tool::rename_path_images(&mut effect.kind, &remap);
-            images.extend(effect.images_mut());
+        if let LayerKind::Fill(fill) = &mut layer.kind {
+            for image in fill.images_mut() {
+                if let Some(next) = remap(image.as_str()) {
+                    *image = next.to_owned();
+                }
+            }
         }
 
-        for image in images {
-            if let Some(next) = remap(image.as_str()) {
-                *image = next.to_owned();
-            }
+        let effects = layer.mask.iter_mut().flat_map(|mask| mask.effects.iter_mut()).chain(&mut layer.content_effects);
+        for effect in effects {
+            rename_effect_images(effect, &remap);
         }
     }
 
     if let Some(next) = project.display.environment_resource().and_then(&remap) {
         project.display.environment = format!("{}{next}", texturecraft_core::project::ENV_RESOURCE_PREFIX);
+    }
+}
+
+/// Whether `source` still holds an image or non-image value after clearing every reference matching `is_removed`
+fn keep_source_after_clear(source: &mut Source, is_removed: &impl Fn(&str) -> bool) -> bool {
+    match source {
+        Source::Image { name, .. } => !is_removed(name),
+        Source::ImageTiles { tiles, .. } => {
+            tiles.retain(|_, name| !is_removed(name));
+            !tiles.is_empty()
+        }
+        Source::Procedural { pattern, .. } => {
+            if let Some(tile) = &mut pattern.tile {
+                tile.inputs.retain(|name| !is_removed(name));
+                if tile.background_image.as_deref().is_some_and(is_removed) {
+                    tile.background_image = None;
+                }
+            }
+            true
+        }
+        Source::Uniform(_) | Source::Anchor { .. } => true,
+    }
+}
+
+fn clear_optional_source(slot: &mut Option<Source>, is_removed: &impl Fn(&str) -> bool) {
+    if let Some(source) = slot.as_mut()
+        && !keep_source_after_clear(source, is_removed)
+    {
+        *slot = None;
+    }
+}
+
+fn clear_fill_references(fill: &mut Fill, is_removed: &impl Fn(&str) -> bool) {
+    fill.sources.retain(|_, source| keep_source_after_clear(source, is_removed));
+}
+
+/// Unbinds every layer, effect, stored path and environment reference whose image name matches `is_removed`
+pub(crate) fn clear_references(project: &mut Project, is_removed: impl Fn(&str) -> bool) {
+    for layer in project.layers.values_mut() {
+        if let LayerKind::Fill(fill) = &mut layer.kind {
+            clear_fill_references(fill, &is_removed);
+        }
+
+        let effects = layer.mask.iter_mut().flat_map(|mask| mask.effects.iter_mut()).chain(&mut layer.content_effects);
+        for effect in effects {
+            effect.inputs.retain(|_, source| keep_source_after_clear(source, &is_removed));
+            match &mut effect.kind {
+                EffectKind::Fill { source, .. } => {
+                    if !keep_source_after_clear(source, &is_removed) {
+                        *source = Source::Uniform([0.5; 3]);
+                    }
+                }
+                EffectKind::Material(fill) => clear_fill_references(fill, &is_removed),
+                EffectKind::Generator(generator) => {
+                    generator.inputs.retain(|_, source| keep_source_after_clear(source, &is_removed));
+                    if let Some(texture) = &mut generator.texture {
+                        clear_optional_source(&mut texture.source, &is_removed);
+                    }
+                    clear_optional_source(&mut generator.grunge, &is_removed);
+                    if let Some(micro) = &mut generator.micro {
+                        clear_optional_source(&mut micro.height_source, &is_removed);
+                        clear_optional_source(&mut micro.normal_source, &is_removed);
+                    }
+                    if let Some(KindControls::Grayscale(grayscale)) = generator.controls.as_deref_mut() {
+                        clear_optional_source(&mut grayscale.source, &is_removed);
+                    }
+                }
+                EffectKind::ColorSelection(selection) => {
+                    if selection.id_map.as_deref().is_some_and(&is_removed) {
+                        selection.id_map = None;
+                    }
+                }
+                EffectKind::Path(_) => crate::path_tool::clear_path_images(&mut effect.kind, &is_removed),
+                _ => {}
+            }
+        }
+    }
+
+    if project.display.environment_resource().is_some_and(&is_removed) {
+        project.display.environment = DisplaySettings::default().environment;
+    }
+}
+
+/// Replaces single-image `Source::Image` references with `Source::ImageTiles` when a UV-tiled baked map is replaced by per-tile imported resources
+pub(crate) fn replace_with_tiled_references(project: &mut Project, replacements: &BTreeMap<String, BTreeMap<u32, String>>) {
+    let upgrade = |source: &mut Source| {
+        if let Source::Image { name, normal_format } = source
+            && let Some(tiles) = replacements.get(name.as_str())
+        {
+            *source = Source::ImageTiles { tiles: tiles.clone(), normal_format: *normal_format };
+        }
+    };
+
+    for layer in project.layers.values_mut() {
+        if let LayerKind::Fill(fill) = &mut layer.kind {
+            for source in fill.sources.values_mut() {
+                upgrade(source);
+            }
+        }
+
+        let effects = layer.mask.iter_mut().flat_map(|mask| mask.effects.iter_mut()).chain(&mut layer.content_effects);
+        for effect in effects {
+            for source in effect.inputs.values_mut() {
+                upgrade(source);
+            }
+            match &mut effect.kind {
+                EffectKind::Fill { source, .. } => upgrade(source),
+                EffectKind::Material(fill) => {
+                    for source in fill.sources.values_mut() {
+                        upgrade(source);
+                    }
+                }
+                EffectKind::Generator(generator) => {
+                    for source in generator.sources_mut() {
+                        upgrade(source);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 

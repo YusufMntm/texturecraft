@@ -1430,18 +1430,6 @@ impl Session {
         }
     }
 
-    /// The image names the tools and the 2D view read, which a resource rename follows
-    pub(crate) fn tool_images_mut(&mut self) -> impl Iterator<Item = &mut String> {
-        [
-            self.tool.stencil.as_mut().map(|stencil| &mut stencil.image),
-            self.tool.brush.alpha_image.as_mut(),
-            self.tool.mask_image.as_mut(),
-            self.view_image.as_mut(),
-        ]
-        .into_iter()
-        .flatten()
-    }
-
     /// Recomposite dirty tiles of every texture set (with the live stroke preview). Returns
     /// whether anything changed.
     pub fn update(&mut self) -> bool {

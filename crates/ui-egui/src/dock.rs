@@ -1599,7 +1599,7 @@ mod image_menu_tests {
             .tex_manager()
             .read()
             .allocated()
-            .filter(|(_, metadata)| metadata.name.starts_with("res_image-"))
+            .filter(|(_, metadata)| metadata.name.starts_with("res_"))
             .fold((0, 0), |(count, bytes), (_, metadata)| (count + 1, bytes + metadata.bytes_used()))
     }
 
@@ -1615,7 +1615,7 @@ mod image_menu_tests {
         assert!(initial_previews < IMAGE_COUNT, "offscreen images must not be resampled: {initial_previews}");
 
         let initial_ids: Vec<_> =
-            harness.ctx.tex_manager().read().allocated().filter(|(_, metadata)| metadata.name.starts_with("res_image-")).map(|(id, _)| *id).collect();
+            harness.ctx.tex_manager().read().allocated().filter(|(_, metadata)| metadata.name.starts_with("res_")).map(|(id, _)| *id).collect();
         harness.run_steps(2);
 
         assert_eq!(preview_stats(&harness.ctx).0, initial_previews);

@@ -270,11 +270,10 @@ impl Session {
             }
             crate::baked_image_entry::retarget_baked_map_references(&before, &mut s.doc);
             let mut new = copy_mask(&src, &mask, &mut s.doc, size)?;
-            for source in new.effects.iter_mut().flat_map(|effect| sources_mut(&mut effect.kind)) {
-                if let Source::Image { name, .. } = source
-                    && let Some(renamed) = renames.get(name.as_str())
-                {
-                    *name = renamed.clone();
+            if !renames.is_empty() {
+                let remap = |name: &str| renames.get(name).map(String::as_str);
+                for effect in &mut new.effects {
+                    crate::resource_cmds::rename_effect_images(effect, &remap);
                 }
             }
             let old = s.doc.project.layer_mut(layer)?.mask.replace(new);
