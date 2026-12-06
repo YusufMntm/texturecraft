@@ -784,6 +784,8 @@ mod tests {
         harness.run_steps(3);
         harness.event(egui::Event::Text("z".into()));
         harness.run_steps(1);
+        let draft = harness.get_by_role_and_label(egui::Role::TextInput, "Rename User0").accesskit_node().value().unwrap();
+        assert!(draft.ends_with('z'), "F2 reopened the editor after the valid rename and took the typing: {draft:?}");
         harness.key_press(egui::Key::Escape);
         harness.run_steps(3);
 
