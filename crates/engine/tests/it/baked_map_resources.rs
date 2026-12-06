@@ -634,3 +634,200 @@ fn failed_edit_rollback_does_not_retarget_live_selections() {
     assert_eq!(session.view, texturecraft_engine::ViewMode::Image);
     assert_eq!(session.view_image.as_deref(), Some("Y_id"), "rolled-back edit must leave the live selection on Y_id");
 }
+
+#[test]
+fn triplanar_fill_renders_unchanged_after_two_tile_replacement() {
+    let mut session = Session::new_project("TriplanarTiled", primitives::udim_plane(), "builtin:udim_plane", None, RESOLUTION).unwrap();
+    execute(&mut session, "bake.run", &json!({"resolution": 16, "maps": ["ambientOcclusion"], "dilation": 0, "ao": {"rays": 4}})).unwrap();
+    let original = session.baked_map_resource_name(0, BakedMap::AmbientOcclusion).unwrap().to_string();
+
+    // Give the two UDIM halves distinct values (left 1001 = 40/255, right 1002 = 220/255)
+    let tile_width = 16usize;
+    let atlas_width = tile_width * 2;
+    let atlas_height = 16usize;
+    let low_value = 40.0 / 255.0;
+    let high_value = 220.0 / 255.0;
+    let mut atlas = vec![0.0f32; atlas_width * atlas_height];
+    for y in 0..atlas_height {
+        for x in 0..atlas_width {
+            atlas[y * atlas_width + x] = if x < tile_width { low_value } else { high_value };
+        }
+    }
+    let baked = session.doc.baked.get_mut(&0).unwrap();
+    baked.resolution = atlas_width as u32;
+    baked.maps.insert(BakedMap::AmbientOcclusion, std::sync::Arc::new(atlas));
+    session.sync_images();
+
+    // Scale 2.0 makes the triplanar projection sample both halves of the whole atlas inside each UDIM tile
+    let layer = execute(&mut session, "layer.add.image", &json!({"name": original, "channel": "roughness", "projection": "triplanar", "scale": 2.0})).unwrap()
+        ["layer"]
+        .as_u64()
+        .unwrap();
+    session.update();
+
+    let (width, height) = session.caches[0].size;
+    let capture = |session: &Session| -> Vec<f32> {
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.push(session.caches[0].composite.value(Channel::Roughness, x, y)[0]);
+            }
+        }
+        pixels
+    };
+    let before = capture(&session);
+    let before_slice = before.as_slice();
+    let tile_1001_pixels = (0..height).flat_map(|y| (0..width / 2).map(move |x| before_slice[(y * width + x) as usize]));
+    assert!(
+        tile_1001_pixels.clone().any(|value| value < 0.3) && tile_1001_pixels.clone().any(|value| value > 0.7),
+        "triplanar projection must sample both halves of the atlas within tile 1001"
+    );
+
+    let dir = std::env::temp_dir().join(format!("texturecraft-triplanar-tiled-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tile_1001 = dir.join("Plane_ao.1001.png");
+    let tile_1002 = dir.join("Plane_ao.1002.png");
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 40, 40, 255])).save(&tile_1001).unwrap();
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([220, 220, 220, 255])).save(&tile_1002).unwrap();
+
+    execute(&mut session, "textureSet.meshMap.import", &json!({"files": [{"path": tile_1001.to_str().unwrap()}, {"path": tile_1002.to_str().unwrap()}]}))
+        .unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+
+    let preserved_name = fill_image_name(&session, layer, Channel::Roughness).expect("triplanar fill keeps a whole-atlas Source::Image").to_string();
+    assert!(session.doc.resources.contains_key(&preserved_name), "preserved whole-atlas resource is stored");
+    assert!(session.images.contains_key(&preserved_name), "preserved whole-atlas resource is decoded");
+
+    session.update();
+    let after = capture(&session);
+    let max_diff = before.iter().zip(&after).map(|(want, got)| (want - got).abs()).fold(0.0f32, f32::max);
+    assert!(max_diff < 1e-3, "triplanar fill output changed after two-tile replacement: max diff {max_diff}");
+
+    execute(&mut session, "edit.undo", &Value::Null).unwrap();
+    assert_eq!(fill_image_name(&session, layer, Channel::Roughness), Some(original.as_str()));
+    assert!(session.is_baked_map_resource(&original));
+    session.update();
+    let undone = capture(&session);
+    let undo_diff = before.iter().zip(&undone).map(|(want, got)| (want - got).abs()).fold(0.0f32, f32::max);
+    assert!(undo_diff < 1e-4, "undo restores the original triplanar output: max diff {undo_diff}");
+}
+
+#[test]
+fn smart_material_import_disambiguates_colliding_snapshots_and_reuses_identical_ones() {
+    let make_material = |gray: f32, label: &str| -> Vec<u8> {
+        let mut source = plane_session();
+        execute(&mut source, "textureSet.rename", &json!({"ts": 0, "name": "Body"})).unwrap();
+        let mut baked = texturecraft_engine::compose::BakedMaps::default();
+        baked.resolution = 16;
+        baked.maps.insert(BakedMap::AmbientOcclusion, std::sync::Arc::new(vec![gray; 16 * 16]));
+        source.doc.baked.insert(0, baked);
+        source.doc.project.texture_sets[0].baked.insert(BakedMap::AmbientOcclusion);
+        source.sync_images();
+        assert_eq!(source.baked_map_resource_name(0, BakedMap::AmbientOcclusion), Some("Body_ambientOcclusion"));
+
+        let layer = LayerId(execute(&mut source, "layer.add.fill", &Value::Null).unwrap()["layer"].as_u64().unwrap());
+        execute(&mut source, "layer.fill.set", &json!({"layer": layer.0, "channel": "roughness", "image": "Body_ambientOcclusion"})).unwrap();
+        source.smart_material_bytes(layer, label).unwrap()
+    };
+
+    let dark_material = make_material(0.2, "DarkAO");
+    let identical_dark_material = make_material(0.2, "DarkAOCopy");
+    let bright_material = make_material(0.8, "BrightAO");
+
+    let mut target = plane_session();
+    let first = target.add_smart_material_bytes(&dark_material).unwrap();
+    assert_eq!(fill_image_name(&target, first.0, Channel::Roughness), Some("Body_ambientOcclusion"));
+    assert_eq!(target.doc.resources.len(), 1);
+
+    // Identical snapshot bytes reuse the existing resource without duplicating it
+    let reused = target.add_smart_material_bytes(&identical_dark_material).unwrap();
+    assert_eq!(fill_image_name(&target, reused.0, Channel::Roughness), Some("Body_ambientOcclusion"));
+    assert_eq!(target.doc.resources.len(), 1, "identical snapshot reuses existing resource");
+
+    // Different snapshot pixels import under a unique name and remap only the incoming layer
+    let colliding = target.add_smart_material_bytes(&bright_material).unwrap();
+    assert_eq!(fill_image_name(&target, first.0, Channel::Roughness), Some("Body_ambientOcclusion"));
+    assert_eq!(fill_image_name(&target, reused.0, Channel::Roughness), Some("Body_ambientOcclusion"));
+    let remapped = fill_image_name(&target, colliding.0, Channel::Roughness).expect("incoming layer references remapped snapshot").to_string();
+    assert_eq!(remapped, "2_Body_ambientOcclusion");
+    assert_eq!(target.doc.resources.len(), 2);
+
+    let first_pixel = target.images["Body_ambientOcclusion"].sample_nearest(0.5, 0.5)[0];
+    let second_pixel = target.images[&remapped].sample_nearest(0.5, 0.5)[0];
+    assert!((first_pixel - 0.2).abs() < 1e-3, "existing snapshot keeps its pixels: {first_pixel}");
+    assert!((second_pixel - 0.8).abs() < 1e-3, "incoming snapshot keeps its own pixels: {second_pixel}");
+
+    // Applying a smart material whose snapshot collides with a live baked map preserves the baked map's name
+    let mut with_baked = plane_session();
+    execute(&mut with_baked, "textureSet.rename", &json!({"ts": 0, "name": "Body"})).unwrap();
+    execute(&mut with_baked, "bake.run", &json!({"resolution": 16, "maps": ["ambientOcclusion"], "dilation": 0, "ao": {"rays": 4}})).unwrap();
+    assert_eq!(with_baked.baked_map_resource_name(0, BakedMap::AmbientOcclusion), Some("Body_ambientOcclusion"));
+    let baked_layer = execute(&mut with_baked, "layer.add.fill", &Value::Null).unwrap()["layer"].as_u64().unwrap();
+    execute(&mut with_baked, "layer.fill.set", &json!({"layer": baked_layer, "channel": "roughness", "image": "Body_ambientOcclusion"})).unwrap();
+
+    let added = with_baked.add_smart_material_bytes(&dark_material).unwrap();
+    assert_eq!(with_baked.baked_map_resource_name(0, BakedMap::AmbientOcclusion), Some("Body_ambientOcclusion"));
+    assert_eq!(fill_image_name(&with_baked, baked_layer, Channel::Roughness), Some("Body_ambientOcclusion"));
+    assert_eq!(fill_image_name(&with_baked, added.0, Channel::Roughness), Some("2_Body_ambientOcclusion"));
+    assert!((with_baked.images["2_Body_ambientOcclusion"].sample_nearest(0.5, 0.5)[0] - 0.2).abs() < 1e-3);
+}
+
+#[test]
+fn tool_and_view_selections_follow_sanitized_and_disambiguated_preserved_atlas() {
+    let mut session = Session::new_project("SanitizedTiled", primitives::udim_plane(), "builtin:udim_plane", None, RESOLUTION).unwrap();
+    execute(&mut session, "textureSet.rename", &json!({"ts": 0, "name": "Set/A"})).unwrap();
+
+    // Occupy the sanitized name so the preserved atlas must both sanitize `/` -> `_` and disambiguate to `2_Set_A_ambientOcclusion`
+    let existing_png = texturecraft_engine::formats::mcmat::mesh_map_png(2, 1, &[0.1; 4]).unwrap();
+    let occupied = session.import_resource_bytes("Set_A_ambientOcclusion", existing_png).unwrap();
+    assert_eq!(occupied, "Set_A_ambientOcclusion");
+
+    execute(&mut session, "bake.run", &json!({"resolution": 16, "maps": ["ambientOcclusion"], "dilation": 0, "ao": {"rays": 4}})).unwrap();
+    let original = session.baked_map_resource_name(0, BakedMap::AmbientOcclusion).unwrap().to_string();
+    assert_eq!(original, "Set/A_ambientOcclusion");
+
+    // A triplanar fill keeps the whole-atlas image preserved during the two-tile replacement
+    let layer = execute(&mut session, "layer.add.image", &json!({"name": original, "channel": "roughness", "projection": "triplanar"})).unwrap()["layer"]
+        .as_u64()
+        .unwrap();
+
+    session.tool.stencil = Some(StencilState::with_look(&original, session.tool.stencil_look));
+    session.tool.brush.alpha_image = Some(original.clone());
+    session.tool.mask_image = Some(original.clone());
+    execute(&mut session, "viewport.view", &json!({"mode": "image", "image": original})).unwrap();
+
+    let dir = std::env::temp_dir().join(format!("texturecraft-tiled-tool-follow-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tile_1001 = dir.join("ao.1001.png");
+    let tile_1002 = dir.join("ao.1002.png");
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 40, 40, 255])).save(&tile_1001).unwrap();
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([220, 220, 220, 255])).save(&tile_1002).unwrap();
+
+    execute(&mut session, "textureSet.meshMap.import", &json!({"files": [{"path": tile_1001.to_str().unwrap()}, {"path": tile_1002.to_str().unwrap()}]}))
+        .unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+
+    let saved = "2_Set_A_ambientOcclusion";
+    assert_eq!(fill_image_name(&session, layer, Channel::Roughness), Some(saved));
+    assert_eq!(session.tool.stencil.as_ref().map(|stencil| stencil.image.as_str()), Some(saved));
+    assert_eq!(session.tool.brush.alpha_image.as_deref(), Some(saved));
+    assert_eq!(session.tool.mask_image.as_deref(), Some(saved));
+    assert_eq!(session.view, texturecraft_engine::ViewMode::Image);
+    assert_eq!(session.view_image.as_deref(), Some(saved));
+
+    execute(&mut session, "edit.undo", &Value::Null).unwrap();
+    assert_eq!(fill_image_name(&session, layer, Channel::Roughness), Some(original.as_str()));
+    assert_eq!(session.tool.stencil.as_ref().map(|stencil| stencil.image.as_str()), Some(original.as_str()));
+    assert_eq!(session.tool.brush.alpha_image.as_deref(), Some(original.as_str()));
+    assert_eq!(session.tool.mask_image.as_deref(), Some(original.as_str()));
+    assert_eq!(session.view, texturecraft_engine::ViewMode::Image);
+    assert_eq!(session.view_image.as_deref(), Some(original.as_str()));
+
+    execute(&mut session, "edit.redo", &Value::Null).unwrap();
+    assert_eq!(fill_image_name(&session, layer, Channel::Roughness), Some(saved));
+    assert_eq!(session.tool.stencil.as_ref().map(|stencil| stencil.image.as_str()), Some(saved));
+    assert_eq!(session.tool.brush.alpha_image.as_deref(), Some(saved));
+    assert_eq!(session.tool.mask_image.as_deref(), Some(saved));
+    assert_eq!(session.view, texturecraft_engine::ViewMode::Image);
+    assert_eq!(session.view_image.as_deref(), Some(saved));
+}

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use texturecraft_compose::ImageRes;
-use texturecraft_core::{Channel, DisplaySettings, Effect, EffectKind, Fill, KindControls, Layer, LayerKind, Project, Source};
+use texturecraft_core::{Channel, DisplaySettings, Effect, EffectKind, Fill, KindControls, Layer, LayerKind, Project, Projection, Source};
 use texturecraft_formats::{MAX_RESOURCE_NAME_LEN, sanitize_resource_name};
 
 use crate::commands::{CommandSpec, always, bad, channel_param, strp};
@@ -571,7 +571,12 @@ pub(crate) fn clear_references(project: &mut Project, is_removed: impl Fn(&str) 
     }
 }
 
-/// Replaces single-image `Source::Image` references in the owning texture set with `Source::ImageTiles` when a UV-tiled baked map is replaced by per-tile imported resources
+/// Whether `projection` samples the source in UV space (so per-tile UDIM images match the whole-atlas layout)
+fn is_uv_projection(projection: &Projection) -> bool {
+    matches!(projection, Projection::Uv { .. } | Projection::UvTile)
+}
+
+/// Replaces UV-projected `Source::Image` references in the owning texture set with `Source::ImageTiles` when a UV-tiled baked map is replaced by per-tile imported resources
 pub(crate) fn replace_with_tiled_references(project: &mut Project, replacements: &BTreeMap<String, crate::tiled_replacement::TiledReplacement>) {
     let layer_sets: std::collections::HashMap<texturecraft_core::LayerId, usize> =
         project.layers.keys().filter_map(|&id| project.locate(id).map(|(ts, _, _)| (id, ts))).collect();
@@ -587,7 +592,9 @@ pub(crate) fn replace_with_tiled_references(project: &mut Project, replacements:
             }
         };
 
-        if let LayerKind::Fill(fill) = &mut layer.kind {
+        if let LayerKind::Fill(fill) = &mut layer.kind
+            && is_uv_projection(&fill.projection)
+        {
             for source in fill.sources.values_mut() {
                 upgrade(source);
             }
@@ -599,8 +606,8 @@ pub(crate) fn replace_with_tiled_references(project: &mut Project, replacements:
                 upgrade(source);
             }
             match &mut effect.kind {
-                EffectKind::Fill { source, .. } => upgrade(source),
-                EffectKind::Material(fill) => {
+                EffectKind::Fill { source, projection, .. } if is_uv_projection(projection) => upgrade(source),
+                EffectKind::Material(fill) if is_uv_projection(&fill.projection) => {
                     for source in fill.sources.values_mut() {
                         upgrade(source);
                     }

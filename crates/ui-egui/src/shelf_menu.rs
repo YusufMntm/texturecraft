@@ -445,6 +445,12 @@ fn row(ui: &mut Ui, width: f32, label: &str, enabled: bool, tokens: &Tokens) -> 
     if enabled { response } else { response.on_hover_cursor(egui::CursorIcon::NotAllowed) }
 }
 
+/// Default save dialog file name for exporting image resource `name`
+#[cfg(not(target_arch = "wasm32"))]
+fn export_image_default_name(name: &str, baked: bool) -> String {
+    if baked { format!("{}.png", texturecraft_engine::formats::export::sanitize_file_stem(name)) } else { name.to_owned() }
+}
+
 /// Asks where to save image resource `name`, then writes it there as imported
 #[cfg(not(target_arch = "wasm32"))]
 fn export_image(app: &mut TextureCraftApp, name: &str) {
@@ -453,7 +459,7 @@ fn export_image(app: &mut TextureCraftApp, name: &str) {
     let baked = app.session.is_baked_map_resource(name);
     let extension =
         if baked { "png".to_owned() } else { std::path::Path::new(name).extension().and_then(|extension| extension.to_str()).unwrap_or_default().to_owned() };
-    let default_name = if baked { format!("{name}.png") } else { name.to_owned() };
+    let default_name = export_image_default_name(name, baked);
     let name = name.to_owned();
     let dialog = FileDialog::save().filter(tr("Image"), &[extension.as_str()]).file_name(&default_name);
     app.ask_file(dialog, Bound::Project, move |app, paths| {
@@ -486,4 +492,30 @@ fn export_brush(app: &mut TextureCraftApp, name: &str) {
 #[cfg(target_arch = "wasm32")]
 fn export_brush(app: &mut TextureCraftApp, _: &str) {
     app.toast(tr("Exporting resources needs the desktop app"), true);
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::export_image_default_name;
+
+    #[test]
+    fn baked_export_default_name_sanitizes_separators_and_windows_invalid_chars() {
+        assert_eq!(export_image_default_name("Body_ambientOcclusion", true), "Body_ambientOcclusion.png");
+
+        let nested = export_image_default_name("Set/Sub\\../One_id", true);
+        assert!(nested.ends_with(".png"));
+        assert!(!nested.contains('/') && !nested.contains('\\'), "path separators must be replaced: {nested}");
+        assert_eq!(nested, "Set_Sub_.._One_id.png");
+
+        let windows_invalid = export_image_default_name("a:b*c?d\"e<f>g|h_id", true);
+        assert!(windows_invalid.ends_with(".png"));
+        assert!(
+            !windows_invalid.chars().any(|ch| matches!(ch, ':' | '*' | '?' | '"' | '<' | '>' | '|')),
+            "Windows-invalid chars must be replaced: {windows_invalid}"
+        );
+        assert_eq!(windows_invalid, "a_b_c_d_e_f_g_h_id.png");
+
+        assert_eq!(export_image_default_name("CON.map", true), "_CON.map.png");
+        assert_eq!(export_image_default_name("plate.png", false), "plate.png");
+    }
 }

@@ -138,6 +138,48 @@ pub(crate) fn baked_map_transitions(previous: &Document, current: &Document) -> 
     transitions
 }
 
+/// Choose the unique, sanitized resource name used to preserve a whole-atlas baked map during a tiled replacement
+fn preserved_atlas_name(old_name: &str, current_baked: &HashSet<String>, remaining: &HashSet<String>, is_taken: impl Fn(&str) -> bool) -> String {
+    let sanitized = texturecraft_formats::sanitize_resource_name(old_name);
+    crate::resource_cmds::unique_resource_name(sanitized, |candidate| {
+        is_taken(candidate)
+            || current_baked.contains(candidate)
+            || (candidate != old_name && remaining.contains(candidate))
+            || crate::fill_alpha::library_alpha_of(candidate).is_some()
+    })
+}
+
+/// Map each tiled-replaced baked map name in `before` to the preserved whole-atlas resource name in `after`, when one was saved
+fn preserved_atlas_renames(before: &Document, after: &Document, tiled_replacements: &BTreeMap<String, TiledReplacement>) -> BTreeMap<String, String> {
+    if tiled_replacements.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let mut probe = before.project.clone();
+    crate::resource_cmds::replace_with_tiled_references(&mut probe, tiled_replacements);
+    let remaining: HashSet<String> = crate::resource_cmds::project_images(&probe).into_iter().collect();
+    let current_baked: HashSet<String> = baked_map_names(after).into_iter().map(|(name, _, _)| name).collect();
+
+    // Pre-existing and file-backed resources were present before any preserved whole-atlas PNG was inserted
+    let mut taken_resources: HashSet<String> =
+        after.resources.keys().filter(|name| before.resources.contains_key(*name) || after.project.resource_sources.contains_key(*name)).cloned().collect();
+
+    let mut preserved = BTreeMap::new();
+    for old_name in tiled_replacements.keys() {
+        if !remaining.contains(old_name) {
+            continue;
+        }
+
+        let saved_name = preserved_atlas_name(old_name, &current_baked, &remaining, |candidate| taken_resources.contains(candidate));
+        if after.resources.contains_key(&saved_name) {
+            taken_resources.insert(saved_name.clone());
+            preserved.insert(old_name.clone(), saved_name);
+        }
+    }
+
+    preserved
+}
+
 /// Retarget every project reference whose baked-map resource identity was replaced, removed or renamed between `previous` and `current`
 pub(crate) fn retarget_baked_map_references(previous: &Document, current: &mut Document) {
     let mut transitions = baked_map_transitions(previous, current);
@@ -165,13 +207,7 @@ pub(crate) fn retarget_baked_map_references(previous: &Document, current: &mut D
                 texturecraft_formats::mcmat::mesh_map_png(baked.resolution, replacement.map.components(), data).ok()
             });
             if let Some(png) = preserved {
-                let sanitized = texturecraft_formats::sanitize_resource_name(old_name);
-                let saved_name = crate::resource_cmds::unique_resource_name(sanitized, |candidate| {
-                    current.resources.contains_key(candidate)
-                        || current_baked.contains(candidate)
-                        || (candidate != old_name && remaining.contains(candidate))
-                        || crate::fill_alpha::library_alpha_of(candidate).is_some()
-                });
+                let saved_name = preserved_atlas_name(old_name, &current_baked, &remaining, |candidate| current.resources.contains_key(candidate));
                 current.resources.insert(saved_name.clone(), Arc::new(png));
                 if saved_name != *old_name {
                     transitions.renames.insert(old_name.clone(), saved_name);
@@ -333,16 +369,36 @@ impl Session {
         }
 
         let mut transitions = baked_map_transitions(other, &self.doc);
-        transitions.removed.extend(transitions.tiled_replacements.keys().filter(|name| !self.doc.resources.contains_key(*name)).cloned());
+        let preserved = preserved_atlas_renames(other, &self.doc, &transitions.tiled_replacements);
+        for old_name in transitions.tiled_replacements.keys() {
+            if let Some(saved_name) = preserved.get(old_name) {
+                if saved_name != old_name {
+                    transitions.renames.insert(old_name.clone(), saved_name.clone());
+                }
+            } else {
+                transitions.removed.insert(old_name.clone());
+            }
+        }
 
-        // Undoing a single-file mesh map import moves tool selections back from the removed imported file to the restored generated map
+        // Undoing a mesh map import moves tool selections back from the removed imported or preserved resource to the restored generated map
+        let mut has_undone_tiled = false;
         for (new_name, texture_set, map) in baked_map_names(&self.doc) {
-            if let Some(imported) = imported_mesh_map_resources(other, texture_set, map)
-                && imported.len() == 1
-                && let Some(old_imported) = imported.into_values().next()
-                && !self.doc.resources.contains_key(&old_imported)
-            {
-                transitions.renames.entry(old_imported).or_insert(new_name);
+            if let Some(imported) = imported_mesh_map_resources(other, texture_set, map) {
+                if imported.len() > 1 {
+                    has_undone_tiled = true;
+                } else if let Some(old_imported) = imported.into_values().next()
+                    && !self.doc.resources.contains_key(&old_imported)
+                {
+                    transitions.renames.entry(old_imported).or_insert(new_name);
+                }
+            }
+        }
+        if has_undone_tiled {
+            let reverse = baked_map_transitions(&self.doc, other);
+            for (restored_name, saved_name) in preserved_atlas_renames(&self.doc, other, &reverse.tiled_replacements) {
+                if saved_name != restored_name && !self.doc.resources.contains_key(&saved_name) {
+                    transitions.renames.entry(saved_name).or_insert(restored_name);
+                }
             }
         }
 

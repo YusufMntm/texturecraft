@@ -192,7 +192,7 @@ impl Session {
             .ok_or_else(|| EngineError::Other("the smart material file has no layer".into()))?;
 
         let resources: BTreeMap<String, Arc<Vec<u8>>> = project_file.resources.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
-        let source = Document {
+        let mut source = Document {
             bake_meshes: Default::default(),
             bake_paint: BTreeMap::new(),
             project: project_file.project,
@@ -204,11 +204,24 @@ impl Session {
         };
 
         let id = self.edit("Add smart material", |s| {
+            // An image whose name the project already uses for other bytes or a live baked map comes in under a unique name
             let before = s.doc.clone();
+            let mut renames = BTreeMap::new();
             for (name, bytes) in &source.resources {
-                s.doc.resources.entry(name.clone()).or_insert_with(|| Arc::clone(bytes));
+                let taken = crate::resource_cmds::unique_resource_name(name.clone(), |candidate| {
+                    s.doc.resources.get(candidate).is_some_and(|have| have != bytes)
+                        || s.baked_images.contains_key(candidate)
+                        || (candidate != name && source.resources.contains_key(candidate))
+                });
+                s.doc.resources.entry(taken.clone()).or_insert_with(|| Arc::clone(bytes));
+                if taken != *name {
+                    renames.insert(name.clone(), taken);
+                }
             }
             crate::baked_image_entry::retarget_baked_map_references(&before, &mut s.doc);
+            if !renames.is_empty() {
+                crate::resource_cmds::rename_references_with(&mut source.project, |name| renames.get(name).map(String::as_str));
+            }
 
             let ts = s.ts();
             let sel = s.selected_layer();
