@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use texturecraft_engine::core::{Channel, LayerId, MAX_RESOLUTION};
+use texturecraft_engine::core::{Channel, LayerId, MAX_RESOLUTION, MIN_RESOLUTION};
 use texturecraft_engine::geom::glam::Vec2;
 use texturecraft_engine::geom::primitives;
 use texturecraft_engine::{Session, ViewMode, execute};
@@ -234,33 +234,44 @@ fn picking_a_layer_in_a_set_without_the_viewed_channel_returns_to_material_and_s
 
 #[test]
 fn channel_view_rgba_accepts_uv_atlas_extents_above_max_resolution() {
-    let mut mesh = primitives::plane(2.0, 1);
+    let mut mesh = primitives::udim_plane();
     mesh.append(&primitives::plane(2.0, 1));
-    let mut s = Session::new_project("t", mesh, "two-planes", None, 128).unwrap();
+    let mut s = Session::new_project("t", mesh, "udim-and-plane", None, MIN_RESOLUTION).unwrap();
     assert_eq!(s.set_count(), 2);
+    assert_eq!(s.doc.project.texture_sets[0].uv_tiles, [1001, 1002]);
 
+    execute(&mut s, "textureSet.resolution", &json!({"ts": 0, "resolution": MAX_RESOLUTION, "height": MIN_RESOLUTION})).unwrap();
     execute(&mut s, "textureSet.channel.add", &json!({"ts": 0, "channel": "user0"})).unwrap();
-    execute(&mut s, "tool.material", &json!({"channel": "user0", "solo": true, "value": 0.8})).unwrap();
-    execute(&mut s, "tool.brush", &json!({"size": 40, "hardness": 100, "flow": 100})).unwrap();
-    execute(&mut s, "tool.strokeUv", &json!({"points": [[0.5, 0.5]]})).unwrap();
-    s.update();
-
-    let set = &mut s.doc.project.texture_sets[0];
-    set.set_size(MAX_RESOLUTION, 64);
-    set.uv_tiles = vec![1001, 1002];
-    let extent = set.size();
+    let extent = s.doc.project.texture_sets[0].size();
     assert!(extent.0 > MAX_RESOLUTION);
+    assert_eq!(s.caches[0].size, extent);
+
+    // Paint distinct User0 values in tile 1001 and beyond column MAX_RESOLUTION in tile 1002
+    execute(&mut s, "tool.brush", &json!({"size": 0.5, "hardness": 100, "flow": 100})).unwrap();
+    execute(&mut s, "tool.material", &json!({"channel": "user0", "solo": true, "value": 0.3})).unwrap();
+    execute(&mut s, "tool.strokeUv", &json!({"points": [[0.25, 0.5]]})).unwrap();
+    execute(&mut s, "tool.material", &json!({"channel": "user0", "solo": true, "value": 0.8})).unwrap();
+    execute(&mut s, "tool.strokeUv", &json!({"points": [[0.75, 0.5]]})).unwrap();
+    s.update();
 
     let atlas = s.channel_view_rgba(0, Channel::User0, extent).expect("a legal two-block atlas still has a channel view");
     assert_eq!(atlas.len(), extent.0 as usize * extent.1 as usize * 4);
-    let center = ((extent.1 / 2 * extent.0 + extent.0 / 2) * 4) as usize;
+    let pixel = |x: u32, y: u32| -> &[u8] {
+        let offset = (y as usize * extent.0 as usize + x as usize) * 4;
+        &atlas[offset..offset + 4]
+    };
+    let row = extent.1 / 2;
+    let left = pixel(MAX_RESOLUTION / 2, row);
+    let beyond_column = MAX_RESOLUTION + MAX_RESOLUTION / 2;
+    assert!(beyond_column > MAX_RESOLUTION);
+    let beyond = pixel(beyond_column, row);
+    assert!(left[0] > 50 && left[0] < 120 && left[0] == left[1] && left[1] == left[2] && left[3] == 255, "tile 1001 painted gray: {left:?}");
     assert!(
-        atlas[center] > 180 && atlas[center] == atlas[center + 1] && atlas[center + 1] == atlas[center + 2],
-        "painted gray: {:?}",
-        &atlas[center..center + 4]
+        beyond[0] > 180 && beyond[0] == beyond[1] && beyond[1] == beyond[2] && beyond[3] == 255,
+        "tile 1002 painted gray beyond MAX_RESOLUTION: {beyond:?}"
     );
-    assert_eq!(atlas[center + 3], 255);
-    assert_eq!(&atlas[0..4], &[0, 0, 0, 255]);
+    assert!(beyond[0] > left[0] + 60, "distinct painted values across tiles: left={left:?}, beyond={beyond:?}");
+    assert_eq!(pixel(0, 0), &[0, 0, 0, 255]);
 
     // Extents beyond the requested set's own size (or zero) are still rejected
     assert!(s.channel_view_rgba(0, Channel::User0, (extent.0 + 1, extent.1)).is_none());
