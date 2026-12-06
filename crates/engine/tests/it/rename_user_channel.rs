@@ -123,3 +123,18 @@ fn invalid_renames_fail_and_removing_a_channel_drops_its_name() {
     assert_eq!(channel_name_in_inspect(&mut session, 0, "user0"), "User0");
     assert_eq!(channel_name_in_inspect(&mut session, 0, "user1"), "User1");
 }
+
+#[test]
+fn resetting_an_already_default_name_keeps_the_redo_history() {
+    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    execute(&mut session, "textureSet.channel.add", &json!({"ts": 1, "channel": "user0"})).unwrap();
+    execute(&mut session, "textureSet.renameChannel", &json!({"ts": 1, "channel": "user0", "name": "Wear Mask"})).unwrap();
+    execute(&mut session, "edit.undo", &Value::Null).unwrap();
+
+    // Nothing changes, so nothing is recorded and the rename can still be redone
+    execute(&mut session, "textureSet.renameChannel", &json!({"ts": 1, "channel": "user0", "reset": true})).unwrap();
+    execute(&mut session, "textureSet.renameChannel", &json!({"ts": 1, "channel": "user0", "name": "User0"})).unwrap();
+    assert_eq!(channel_name_in_inspect(&mut session, 1, "user0"), "User0");
+    execute(&mut session, "edit.redo", &Value::Null).unwrap();
+    assert_eq!(channel_name_in_inspect(&mut session, 1, "user0"), "Wear Mask");
+}

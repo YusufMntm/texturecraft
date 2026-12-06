@@ -567,6 +567,11 @@ fn rename_channel(s: &mut Session, p: &Value) -> Result<Value> {
         (!name.is_empty() && name != channel.label()).then(|| name.to_owned())
     };
 
+    // Already so (e.g. resetting a default name): no undo step, the redo history stays.
+    if s.doc.project.texture_set(ts)?.custom_channel_name(channel) == custom.as_deref() {
+        return Ok(Value::Null);
+    }
+
     s.edit("Rename channel", |s| {
         s.doc.project.texture_set_mut(ts)?.set_channel_name(channel, custom);
         Ok(())
