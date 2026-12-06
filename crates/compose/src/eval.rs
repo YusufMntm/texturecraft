@@ -259,6 +259,7 @@ impl Composite {
         if !img.is_allocated(x / TILE, y / TILE) {
             return c.default_value();
         }
+
         if c.components() == 3 { [decode(k, raw[0]), decode(k, raw[1]), decode(k, raw[2])] } else { [decode(k, raw[0]); 3] }
     }
 }
@@ -1348,11 +1349,11 @@ fn blur_with_wrap(data: &mut [f32], width: usize, height: usize, radius: usize, 
     let mut fixed: Vec<i64> = data.par_iter().with_min_len(MIN_PARALLEL_TEXELS).map(to_fixed).collect();
     blur_rows(&mut fixed, width, radius, wrap.0);
 
-    let mut columns = transpose(&fixed, width, height);
+    let mut columns = vec![0; fixed.len()];
+    transpose_into(&fixed, width, height, &mut columns, |value| value);
+    drop(fixed);
     blur_rows(&mut columns, height, radius, wrap.1);
-    transpose_into(&columns, height, width, &mut fixed);
-
-    data.par_iter_mut().with_min_len(MIN_PARALLEL_TEXELS).zip(fixed).for_each(|(target, blurred)| *target = (blurred as f64 / FIX) as f32);
+    transpose_into(&columns, height, width, data, |value| (value as f64 / FIX) as f32);
 }
 
 /// The box blurs `blur` runs along each axis
@@ -1364,17 +1365,21 @@ fn blur_rows(data: &mut [i64], w: usize, r: usize, wrap: bool) {
         return;
     }
 
-    data.par_chunks_mut(w).with_min_len(lines_per_task(w)).for_each(|row| {
-        let mut scratch = vec![0i64; row.len()];
-        for _ in 0..BLUR_BOX_PASSES {
-            if wrap {
-                box_line_wrapped(row, &mut scratch, r);
-            } else {
-                box_line(row, &mut scratch, r);
+    let pass = if wrap { box_line_wrapped } else { box_line };
+    data.par_chunks_mut(w).with_min_len(lines_per_task(w)).for_each_init(
+        || vec![0; w],
+        |scratch, row| {
+            let scratch = &mut scratch[..row.len()];
+            for _ in 0..BLUR_BOX_PASSES / 2 {
+                pass(row, scratch, r);
+                pass(scratch, row, r);
             }
-            row.copy_from_slice(&scratch);
-        }
-    });
+            if !BLUR_BOX_PASSES.is_multiple_of(2) {
+                pass(row, scratch, r);
+                row.copy_from_slice(scratch);
+            }
+        },
+    );
 }
 
 /// One box blur of radius `r` of a line (texels past the ends count as 0).
@@ -1416,18 +1421,12 @@ fn box_line_wrapped(source: &[i64], output: &mut [i64], radius: usize) {
     }
 }
 
-/// `src` (`w × h`, row-major) transposed to `h × w`.
-fn transpose(src: &[i64], w: usize, h: usize) -> Vec<i64> {
-    let mut out = vec![0i64; src.len()];
-    transpose_into(src, w, h, &mut out);
-    out
-}
-
-fn transpose_into(src: &[i64], w: usize, h: usize, out: &mut [i64]) {
+/// Transpose the fixed-point rows, converting directly into the output representation.
+fn transpose_into<T: Send>(src: &[i64], w: usize, h: usize, out: &mut [T], convert: impl Fn(i64) -> T + Sync) {
     if h > 0 {
         out.par_chunks_mut(h).with_min_len(lines_per_task(h)).enumerate().for_each(|(x, col)| {
             for (y, d) in col.iter_mut().enumerate() {
-                *d = src.get(y * w + x).copied().unwrap_or(0);
+                *d = convert(src.get(y * w + x).copied().unwrap_or(0));
             }
         });
     }
@@ -2966,7 +2965,7 @@ fn plan_node<'a>(
 }
 
 /// Whether a base colour effect reads the layer's other channels as its material: Baked Lighting Stylized's highlights, Environment Lighting, PBR Validate's metal
-pub(crate) fn lights_material(kind: &EffectKind) -> bool {
+pub fn lights_material(kind: &EffectKind) -> bool {
     match kind {
         EffectKind::Filter(filter @ Filter::BakedLighting { .. }) => filter.stylized_lighting().is_some_and(|(stylized, _)| stylized.output.specular()),
         EffectKind::Filter(Filter::EnvironmentLighting { .. } | Filter::PbrValidate(_)) => true,
@@ -3202,6 +3201,7 @@ impl<'a, 'b> Texel<'a, 'b> {
         if let Tape::Replay(..) = self.tape {
             return self.tape.next();
         }
+
         let m = self.node_mask(n);
         if let Tape::Record(t) = &mut self.tape {
             t.push(m);
@@ -3217,9 +3217,11 @@ impl<'a, 'b> Texel<'a, 'b> {
             if cov <= 0.0 {
                 return None;
             }
+
             let v = if c.comps == 3 { [self.tape.next(), self.tape.next(), self.tape.next()] } else { [self.tape.next(); 3] };
             return Some((v, cov));
         }
+
         let r = self.content(content, c);
         if let Tape::Record(t) = &mut self.tape {
             match r {
@@ -4423,6 +4425,7 @@ impl<'a, 'b> Texel<'a, 'b> {
         if n.parts.as_ref().is_some_and(|p| !self.in_parts(p)) {
             return 0.0;
         }
+
         let m = match &n.mask {
             Some(mp) => self.mask(mp),
             None => 1.0,
@@ -4430,6 +4433,7 @@ impl<'a, 'b> Texel<'a, 'b> {
         if !n.height_mask.enabled || m <= 0.0 || m >= 1.0 {
             return m;
         }
+
         let height = Channel::Height.index();
         let h = n.chans.iter().find(|c| c.ch == height).and_then(|c| self.content(&n.content, c)).map_or(0.0, |(v, _)| v[0]);
         n.height_mask.apply(m, h)
@@ -5718,7 +5722,8 @@ pub type FlatTile = (Channel, (u32, u32), Vec<u16>);
 
 /// Flatten one paint or fill layer: its content (with content effects) times its mask, as
 /// premultiplied (value, coverage) tiles per enabled channel, ready to become a plain paint
-/// layer. Groups are not supported (None).
+/// layer. The layer and the folders holding it count as shown, so a layer in a hidden folder
+/// reads the stack below it as it draws with the folder shown. Groups are not supported (None).
 pub fn flatten_layer(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Option<Vec<FlatTile>> {
     let set = inputs.project.texture_set(inputs.ts).ok()?;
     if inputs.project.content_layer(id)?.is_group() {
@@ -5728,10 +5733,7 @@ pub fn flatten_layer(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Opti
     let channels: Vec<Channel> = set.channel_list();
 
     // Plan the layer forced visible so hidden layers flatten too
-    let mut solo = inputs.project.clone();
-    if let Some(l) = solo.layers.get_mut(&id) {
-        l.visible = true;
-    }
+    let solo = shown_in_place(inputs.project, id);
     let visible_inputs = Inputs { project: &solo, preview: None, block_scales: inputs.block_scales.clone(), ..*inputs };
     let projectors = ProjectorDepthCache::default();
     let mut visible_inputs = EvaluationInputs::new(&visible_inputs, &projectors);
@@ -5744,6 +5746,7 @@ pub fn flatten_layer(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Opti
         .map(|&(tx, ty)| {
             let nodes = plan(&visible_inputs, &[id], &channels, tx, ty, 0, Some(&fields));
             let Some(n) = nodes.first() else { return Vec::new() };
+
             let full = below_plan(&visible_inputs, (id, 0), &planned_channels, (tx, ty), Some(&fields), n.lights);
             let mut buffers: Vec<(Channel, Vec<u16>, bool)> =
                 n.chans.iter().filter_map(|c| Channel::ALL.get(c.ch).map(|ch| (*ch, vec![0u16; TILE_AREA * (c.comps + 1)], false))).collect();
@@ -5816,6 +5819,43 @@ fn normal_over(under: &[f32; 3], shown: &[f32; 3], coverage: f32, comps: usize, 
     Some(premultiplied)
 }
 
+/// One channel of a flattened folder at one texel, from the folder's children over black, over
+/// white and over the stack below, and the stack below alone (`[low, high, shown, under]`): the
+/// premultiplied value and coverage it lays down (None where it shows the stack as it is), and
+/// whether the result leaves the channel's range
+pub fn folder_texel([low, high, shown, under]: [&[f32; 3]; 4], comps: usize, signed: bool) -> (Option<[f32; 4]>, bool) {
+    let comps = comps.clamp(1, 3);
+    let hidden = low.iter().zip(high).take(comps).map(|(low, high)| 1.0 - (high - low)).sum::<f32>() / comps as f32;
+    let range = if signed { (-1.0, 1.0) } else { (0.0, 1.0) };
+    let premultiplied = normal_over(under, shown, hidden.clamp(0.0, 1.0), comps, range);
+    let clipped = match premultiplied {
+        Some(values) => {
+            let coverage = values[3];
+            let min = range.0 * coverage - RANGE_TOLERANCE;
+            let max = range.1 * coverage + RANGE_TOLERANCE;
+            values.iter().take(comps).any(|value| *value < min || *value > max)
+        }
+        None => shown.iter().zip(under).take(comps).any(|(shown, under)| (shown - under).abs() > RANGE_TOLERANCE),
+    };
+    (premultiplied, clipped)
+}
+
+/// `project` with layer `id` and the folders holding it forced visible: a flatten gives what the
+/// layer draws where it is, over the stack below it, as when they are all shown
+fn shown_in_place(project: &Project, id: LayerId) -> Project {
+    let mut shown = project.clone();
+    let mut layer = Some(id);
+    for _ in 0..=texturecraft_core::project::MAX_DEPTH + 1 {
+        let Some(id) = layer else { break };
+        if let Some(own) = shown.layers.get_mut(&id) {
+            own.visible = true;
+        }
+        layer = project.locate(id).and_then(|(_, parent, _)| parent);
+    }
+
+    shown
+}
+
 /// One tile of a flattened folder's mask: (tile, mask value + coverage data)
 pub type FlatMaskTile = ((u32, u32), Vec<u16>);
 
@@ -5833,10 +5873,7 @@ pub fn flatten_folder(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Res
     }
 
     // Force visibility so hidden folders can be flattened
-    let mut forced_visible = inputs.project.clone();
-    if let Some(layer) = forced_visible.layers.get_mut(&id) {
-        layer.visible = true;
-    }
+    let forced_visible = shown_in_place(inputs.project, id);
     let visible_inputs = Inputs { project: &forced_visible, preview: None, block_scales: inputs.block_scales.clone(), ..*inputs };
     let projectors = ProjectorDepthCache::default();
     let mut visible_inputs = EvaluationInputs::new(&visible_inputs, &projectors);
@@ -5893,21 +5930,10 @@ pub fn flatten_folder(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Res
                     else {
                         continue;
                     };
-                    let comps = planned.comps.min(3);
-                    let hidden = low.iter().zip(high).take(comps).map(|(low, high)| 1.0 - (high - low)).sum::<f32>() / comps as f32;
-                    let range = if channel.kind() == ChannelKind::Signed { (-1.0, 1.0) } else { (0.0, 1.0) };
-                    let premultiplied = normal_over(under, shown, hidden.clamp(0.0, 1.0), comps, range);
+
+                    let (premultiplied, clipped) = folder_texel([low, high, shown, under], planned.comps, channel.kind() == ChannelKind::Signed);
 
                     // Clipping matters only where the folder mask exposes the result
-                    let clipped = match premultiplied {
-                        Some(values) => {
-                            let coverage = values[3];
-                            let min = range.0 * coverage - RANGE_TOLERANCE;
-                            let max = range.1 * coverage + RANGE_TOLERANCE;
-                            values.iter().take(comps).any(|value| *value < min || *value > max)
-                        }
-                        None => shown.iter().zip(under).take(comps).any(|(shown, under)| (shown - under).abs() > RANGE_TOLERANCE),
-                    };
                     if clipped && folder_mask > 0.0 {
                         return None;
                     }
