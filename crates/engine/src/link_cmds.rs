@@ -696,7 +696,7 @@ impl Session {
                 session.doc.resources.remove(name);
                 session.doc.project.resource_sources.remove(name);
             }
-            crate::baked_image_entry::retarget_baked_map_references(&before, &mut session.doc);
+            session.retarget_baked_map_references(&before);
 
             Ok(names)
         })?;

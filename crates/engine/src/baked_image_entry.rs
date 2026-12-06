@@ -149,84 +149,6 @@ fn preserved_atlas_name(old_name: &str, current_baked: &HashSet<String>, remaini
     })
 }
 
-/// Map each tiled-replaced baked map name in `before` to the preserved whole-atlas resource name in `after`, when one was saved
-fn preserved_atlas_renames(before: &Document, after: &Document, tiled_replacements: &BTreeMap<String, TiledReplacement>) -> BTreeMap<String, String> {
-    if tiled_replacements.is_empty() {
-        return BTreeMap::new();
-    }
-
-    let mut probe = before.project.clone();
-    crate::resource_cmds::replace_with_tiled_references(&mut probe, tiled_replacements);
-    let remaining: HashSet<String> = crate::resource_cmds::project_images(&probe).into_iter().collect();
-    let current_baked: HashSet<String> = baked_map_names(after).into_iter().map(|(name, _, _)| name).collect();
-
-    // Pre-existing and file-backed resources were present before any preserved whole-atlas PNG was inserted
-    let mut taken_resources: HashSet<String> =
-        after.resources.keys().filter(|name| before.resources.contains_key(*name) || after.project.resource_sources.contains_key(*name)).cloned().collect();
-
-    let mut preserved = BTreeMap::new();
-    for old_name in tiled_replacements.keys() {
-        if !remaining.contains(old_name) {
-            continue;
-        }
-
-        let saved_name = preserved_atlas_name(old_name, &current_baked, &remaining, |candidate| taken_resources.contains(candidate));
-        if after.resources.contains_key(&saved_name) {
-            taken_resources.insert(saved_name.clone());
-            preserved.insert(old_name.clone(), saved_name);
-        }
-    }
-
-    preserved
-}
-
-/// Retarget every project reference whose baked-map resource identity was replaced, removed or renamed between `previous` and `current`
-pub(crate) fn retarget_baked_map_references(previous: &Document, current: &mut Document) {
-    let mut transitions = baked_map_transitions(previous, current);
-
-    // Upgrade owning-set UV-tiled references to ImageTiles; preserve a whole-atlas resource for any other consumer that still reads the atlas
-    if !transitions.tiled_replacements.is_empty() {
-        crate::resource_cmds::replace_with_tiled_references(&mut current.project, &transitions.tiled_replacements);
-
-        let remaining: HashSet<String> = crate::resource_cmds::project_images(&current.project).into_iter().collect();
-        let current_baked: HashSet<String> = baked_map_names(current).into_iter().map(|(name, _, _)| name).collect();
-        for (old_name, replacement) in &transitions.tiled_replacements {
-            if !remaining.contains(old_name) {
-                transitions.removed.insert(old_name.clone());
-                continue;
-            }
-
-            let preserved = current.baked.get(&replacement.texture_set).and_then(|baked| {
-                let data = baked.maps.get(&replacement.map)?;
-                let height = baked.height(replacement.map);
-                let limit = texturecraft_formats::MAX_IMAGE_SIZE;
-                if baked.resolution == 0 || height == 0 || baked.resolution > limit || height > limit {
-                    return None;
-                }
-
-                texturecraft_formats::mcmat::mesh_map_png(baked.resolution, replacement.map.components(), data).ok()
-            });
-            if let Some(png) = preserved {
-                let saved_name = preserved_atlas_name(old_name, &current_baked, &remaining, |candidate| current.resources.contains_key(candidate));
-                current.resources.insert(saved_name.clone(), Arc::new(png));
-                if saved_name != *old_name {
-                    transitions.renames.insert(old_name.clone(), saved_name);
-                }
-            } else {
-                transitions.removed.insert(old_name.clone());
-            }
-        }
-    }
-
-    if !transitions.removed.is_empty() {
-        crate::resource_cmds::clear_references(&mut current.project, |name| transitions.removed.contains(name));
-    }
-
-    if !transitions.renames.is_empty() {
-        crate::resource_cmds::rename_references_with(&mut current.project, |name| transitions.renames.get(name).map(String::as_str));
-    }
-}
-
 /// Expand a baked 1- or 3-component float map into a decoded [`ImageRes`]
 fn baked_map_to_image(width: u32, height: u32, components: usize, data: &[f32]) -> Option<Arc<ImageRes>> {
     let texel_count = usize::try_from(width).ok()?.checked_mul(usize::try_from(height).ok()?)?;
@@ -362,6 +284,73 @@ impl Session {
         (removed_or_replaced, added, changed)
     }
 
+    /// Image names currently held by live tool or viewport selections
+    fn live_selected_images(&self) -> impl Iterator<Item = &str> {
+        self.tool
+            .stencil
+            .as_ref()
+            .map(|stencil| stencil.image.as_str())
+            .into_iter()
+            .chain(self.tool.brush.alpha_image.as_deref())
+            .chain(self.tool.mask_image.as_deref())
+            .chain((self.view == crate::ViewMode::Image).then_some(self.view_image.as_deref()).flatten())
+    }
+
+    /// Retarget every project reference whose baked-map resource identity was replaced, removed or renamed between `previous` and `self.doc`
+    pub(crate) fn retarget_baked_map_references(&mut self, previous: &Document) {
+        let mut transitions = baked_map_transitions(previous, &self.doc);
+
+        // Upgrade owning-set UV-tiled references to ImageTiles; preserve a whole-atlas resource for any other consumer or live selection that still reads the atlas
+        if !transitions.tiled_replacements.is_empty() {
+            crate::resource_cmds::replace_with_tiled_references(&mut self.doc.project, &transitions.tiled_replacements);
+
+            let remaining: HashSet<String> =
+                crate::resource_cmds::project_images(&self.doc.project).into_iter().chain(self.live_selected_images().map(str::to_owned)).collect();
+            let current_baked: HashSet<String> = baked_map_names(&self.doc).into_iter().map(|(name, _, _)| name).collect();
+            for (old_name, replacement) in &transitions.tiled_replacements {
+                if !remaining.contains(old_name) {
+                    transitions.removed.insert(old_name.clone());
+                    continue;
+                }
+
+                let preserved = self.doc.baked.get(&replacement.texture_set).and_then(|baked| {
+                    let data = baked.maps.get(&replacement.map)?;
+                    let height = baked.height(replacement.map);
+                    let limit = texturecraft_formats::MAX_IMAGE_SIZE;
+                    if baked.resolution == 0 || height == 0 || baked.resolution > limit || height > limit {
+                        return None;
+                    }
+
+                    texturecraft_formats::mcmat::mesh_map_png(baked.resolution, replacement.map.components(), data).ok()
+                });
+                if let Some(png) = preserved {
+                    let saved_name = preserved_atlas_name(old_name, &current_baked, &remaining, |candidate| self.doc.resources.contains_key(candidate));
+                    self.doc.resources.insert(saved_name.clone(), Arc::new(png));
+                    self.doc.preserved_atlases.insert((replacement.texture_set, replacement.map), saved_name.clone());
+                    if saved_name != *old_name {
+                        transitions.renames.insert(old_name.clone(), saved_name);
+                    }
+                } else {
+                    transitions.removed.insert(old_name.clone());
+                }
+            }
+        }
+
+        let mut preserved_atlases = std::mem::take(&mut self.doc.preserved_atlases);
+        preserved_atlases.retain(|&(texture_set, map), saved_name| {
+            self.doc.resources.contains_key(saved_name) && imported_mesh_map_resources(&self.doc, texture_set, map).is_some_and(|tiles| tiles.len() > 1)
+        });
+        self.doc.preserved_atlases = preserved_atlases;
+
+        if !transitions.removed.is_empty() {
+            crate::resource_cmds::clear_references(&mut self.doc.project, |name| transitions.removed.contains(name));
+        }
+
+        if !transitions.renames.is_empty() {
+            crate::resource_cmds::rename_references_with(&mut self.doc.project, |name| transitions.renames.get(name).map(String::as_str));
+        }
+    }
+
     /// Point tool image selections at renamed baked maps and renamed imported resources, and clear removed ones, in one non-cascading pass
     pub(crate) fn follow_renamed_baked_resources(&mut self, other: &Document) {
         if self.tool.stencil.is_none() && self.tool.brush.alpha_image.is_none() && self.tool.mask_image.is_none() && self.view_image.is_none() {
@@ -369,9 +358,13 @@ impl Session {
         }
 
         let mut transitions = baked_map_transitions(other, &self.doc);
-        let preserved = preserved_atlas_renames(other, &self.doc, &transitions.tiled_replacements);
-        for old_name in transitions.tiled_replacements.keys() {
-            if let Some(saved_name) = preserved.get(old_name) {
+        for (old_name, replacement) in &transitions.tiled_replacements {
+            if let Some(saved_name) = self
+                .doc
+                .preserved_atlases
+                .get(&(replacement.texture_set, replacement.map))
+                .filter(|saved_name| self.doc.resources.contains_key(saved_name.as_str()))
+            {
                 if saved_name != old_name {
                     transitions.renames.insert(old_name.clone(), saved_name.clone());
                 }
@@ -381,23 +374,19 @@ impl Session {
         }
 
         // Undoing a mesh map import moves tool selections back from the removed imported or preserved resource to the restored generated map
-        let mut has_undone_tiled = false;
         for (new_name, texture_set, map) in baked_map_names(&self.doc) {
             if let Some(imported) = imported_mesh_map_resources(other, texture_set, map) {
                 if imported.len() > 1 {
-                    has_undone_tiled = true;
+                    if let Some(saved_name) =
+                        other.preserved_atlases.get(&(texture_set, map)).filter(|saved_name| !self.doc.resources.contains_key(saved_name.as_str()))
+                        && saved_name != &new_name
+                    {
+                        transitions.renames.entry(saved_name.clone()).or_insert(new_name);
+                    }
                 } else if let Some(old_imported) = imported.into_values().next()
                     && !self.doc.resources.contains_key(&old_imported)
                 {
                     transitions.renames.entry(old_imported).or_insert(new_name);
-                }
-            }
-        }
-        if has_undone_tiled {
-            let reverse = baked_map_transitions(&self.doc, other);
-            for (restored_name, saved_name) in preserved_atlas_renames(&self.doc, other, &reverse.tiled_replacements) {
-                if saved_name != restored_name && !self.doc.resources.contains_key(&saved_name) {
-                    transitions.renames.entry(saved_name).or_insert(restored_name);
                 }
             }
         }

@@ -48,7 +48,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         let before = s.doc.clone();
         let resolution = use_images(s, CMD, ts, map, &images)?;
         detach_imported_sources(&mut s.doc.project, ts, |previous| previous == map);
-        crate::baked_image_entry::retarget_baked_map_references(&before, &mut s.doc);
+        s.retarget_baked_map_references(&before);
         Ok(resolution)
     })?;
 
@@ -153,7 +153,7 @@ fn clear(session: &mut Session, params: &Value) -> Result<Value> {
         set.baked.remove(&map);
         set.bake_sources.remove(&map);
         detach_imported_sources(&mut session.doc.project, texture_set, |previous| previous == map);
-        crate::baked_image_entry::retarget_baked_map_references(&before, &mut session.doc);
+        session.retarget_baked_map_references(&before);
 
         Ok(())
     })?;

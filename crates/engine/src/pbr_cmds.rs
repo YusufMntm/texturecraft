@@ -326,7 +326,7 @@ impl Session {
                 s.doc.resources.insert(n.clone(), bytes.clone());
             }
             s.doc.project.resource_sources.extend(resource_sources);
-            crate::baked_image_entry::retarget_baked_map_references(&before, &mut s.doc);
+            s.retarget_baked_map_references(&before);
             let id = s.doc.project.alloc_id();
             crate::layer_cmds::insert_selected(s, Layer::new(id, layer_name.clone(), LayerKind::Fill(fill), &channels))
         })?;

@@ -321,7 +321,7 @@ impl Session {
         entry.maps.extend(maps);
         self.doc.project.texture_set_mut(texture_set)?.baked = entry.maps.keys().copied().collect();
         self.record_bake_sources(texture_set, recorded, &stored)?;
-        crate::baked_image_entry::retarget_baked_map_references(&before, &mut self.doc);
+        self.retarget_baked_map_references(&before);
         Ok(())
     }
 

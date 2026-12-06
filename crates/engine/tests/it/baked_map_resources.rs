@@ -2,7 +2,7 @@
 //! survive removing unused resources, and disappear when cleared or undone
 
 use serde_json::{Value, json};
-use texturecraft_engine::core::{BakedMap, Channel, LayerId, LayerKind, Source};
+use texturecraft_engine::core::{BakedMap, Channel, EffectKind, LayerId, LayerKind, Source};
 use texturecraft_engine::geom::primitives;
 use texturecraft_engine::{Session, StencilState, execute};
 
@@ -830,4 +830,259 @@ fn tool_and_view_selections_follow_sanitized_and_disambiguated_preserved_atlas()
     assert_eq!(session.tool.mask_image.as_deref(), Some(saved));
     assert_eq!(session.view, texturecraft_engine::ViewMode::Image);
     assert_eq!(session.view_image.as_deref(), Some(saved));
+}
+
+#[test]
+fn live_selection_only_preserves_two_tile_atlas_through_import_and_undo_redo() {
+    // Plain name, no layer referencing the two-tile AO bake: only stencil and image view hold it
+    let mut session = Session::new_project("LiveSelectionTiled", primitives::udim_plane(), "builtin:udim_plane", None, RESOLUTION).unwrap();
+    execute(&mut session, "bake.run", &json!({"resolution": 16, "maps": ["ambientOcclusion"], "dilation": 0, "ao": {"rays": 4}})).unwrap();
+    let original = session.baked_map_resource_name(0, BakedMap::AmbientOcclusion).unwrap().to_string();
+
+    session.tool.stencil = Some(StencilState::with_look(&original, session.tool.stencil_look));
+    execute(&mut session, "viewport.view", &json!({"mode": "image", "image": original})).unwrap();
+
+    let dir = std::env::temp_dir().join(format!("texturecraft-live-selection-tiled-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tile_1001 = dir.join("ao.1001.png");
+    let tile_1002 = dir.join("ao.1002.png");
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 40, 40, 255])).save(&tile_1001).unwrap();
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([220, 220, 220, 255])).save(&tile_1002).unwrap();
+
+    execute(&mut session, "textureSet.meshMap.import", &json!({"files": [{"path": tile_1001.to_str().unwrap()}, {"path": tile_1002.to_str().unwrap()}]}))
+        .unwrap();
+
+    assert_eq!(session.tool.stencil.as_ref().map(|stencil| stencil.image.as_str()), Some(original.as_str()));
+    assert_eq!(session.view, texturecraft_engine::ViewMode::Image);
+    assert_eq!(session.view_image.as_deref(), Some(original.as_str()));
+    assert!(session.doc.resources.contains_key(&original), "whole-atlas PNG is preserved for live selections");
+    assert!(session.images.contains_key(&original), "preserved whole-atlas PNG is decoded");
+    assert!(!session.is_baked_map_resource(&original));
+    let left = session.images[&original].sample_nearest(0.25, 0.5)[0];
+    let right = session.images[&original].sample_nearest(0.75, 0.5)[0];
+    assert!((left - 40.0 / 255.0).abs() < 0.02, "preserved left half matches tile 1001: {left}");
+    assert!((right - 220.0 / 255.0).abs() < 0.02, "preserved right half matches tile 1002: {right}");
+
+    execute(&mut session, "edit.undo", &Value::Null).unwrap();
+    assert!(session.is_baked_map_resource(&original));
+    assert!(!session.doc.resources.contains_key(&original));
+    assert_eq!(session.tool.stencil.as_ref().map(|stencil| stencil.image.as_str()), Some(original.as_str()));
+    assert_eq!(session.view, texturecraft_engine::ViewMode::Image);
+    assert_eq!(session.view_image.as_deref(), Some(original.as_str()));
+
+    execute(&mut session, "edit.redo", &Value::Null).unwrap();
+    assert!(!session.is_baked_map_resource(&original));
+    assert!(session.doc.resources.contains_key(&original));
+    assert!(session.images.contains_key(&original));
+    assert_eq!(session.tool.stencil.as_ref().map(|stencil| stencil.image.as_str()), Some(original.as_str()));
+    assert_eq!(session.view, texturecraft_engine::ViewMode::Image);
+    assert_eq!(session.view_image.as_deref(), Some(original.as_str()));
+
+    // Disambiguated sanitized name, still with no layer referencing it: undo/redo restore both selections
+    let mut sanitized = Session::new_project("LiveSelectionSanitized", primitives::udim_plane(), "builtin:udim_plane", None, RESOLUTION).unwrap();
+    execute(&mut sanitized, "textureSet.rename", &json!({"ts": 0, "name": "Set/A"})).unwrap();
+    let occupied_png = texturecraft_engine::formats::mcmat::mesh_map_png(2, 1, &[0.1; 4]).unwrap();
+    assert_eq!(sanitized.import_resource_bytes("Set_A_ambientOcclusion", occupied_png).unwrap(), "Set_A_ambientOcclusion");
+    execute(&mut sanitized, "bake.run", &json!({"resolution": 16, "maps": ["ambientOcclusion"], "dilation": 0, "ao": {"rays": 4}})).unwrap();
+    let slash_name = sanitized.baked_map_resource_name(0, BakedMap::AmbientOcclusion).unwrap().to_string();
+    assert_eq!(slash_name, "Set/A_ambientOcclusion");
+
+    sanitized.tool.stencil = Some(StencilState::with_look(&slash_name, sanitized.tool.stencil_look));
+    execute(&mut sanitized, "viewport.view", &json!({"mode": "image", "image": slash_name})).unwrap();
+
+    execute(&mut sanitized, "textureSet.meshMap.import", &json!({"files": [{"path": tile_1001.to_str().unwrap()}, {"path": tile_1002.to_str().unwrap()}]}))
+        .unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+
+    let saved = "2_Set_A_ambientOcclusion";
+    assert!(sanitized.doc.resources.contains_key(saved));
+    assert!(sanitized.images.contains_key(saved));
+    assert_eq!(sanitized.tool.stencil.as_ref().map(|stencil| stencil.image.as_str()), Some(saved));
+    assert_eq!(sanitized.view, texturecraft_engine::ViewMode::Image);
+    assert_eq!(sanitized.view_image.as_deref(), Some(saved));
+
+    execute(&mut sanitized, "edit.undo", &Value::Null).unwrap();
+    assert!(sanitized.is_baked_map_resource(&slash_name));
+    assert_eq!(sanitized.tool.stencil.as_ref().map(|stencil| stencil.image.as_str()), Some(slash_name.as_str()));
+    assert_eq!(sanitized.view, texturecraft_engine::ViewMode::Image);
+    assert_eq!(sanitized.view_image.as_deref(), Some(slash_name.as_str()));
+
+    execute(&mut sanitized, "edit.redo", &Value::Null).unwrap();
+    assert!(sanitized.doc.resources.contains_key(saved));
+    assert!(sanitized.images.contains_key(saved));
+    assert_eq!(sanitized.tool.stencil.as_ref().map(|stencil| stencil.image.as_str()), Some(saved));
+    assert_eq!(sanitized.view, texturecraft_engine::ViewMode::Image);
+    assert_eq!(sanitized.view_image.as_deref(), Some(saved));
+}
+
+#[test]
+fn smart_material_import_reserves_missing_destination_and_incoming_references() {
+    let solid_png = |gray: f32| texturecraft_engine::formats::mcmat::mesh_map_png(2, 1, &[gray; 4]).unwrap();
+
+    // Destination holds `grain.png` (dark) plus a fill referencing a removed `2_grain.png`
+    let mut target = plane_session();
+    let dark_grain = solid_png(0.2);
+    assert_eq!(target.import_resource_bytes("grain.png", dark_grain.clone()).unwrap(), "grain.png");
+    assert_eq!(target.import_resource_bytes("2_grain.png", solid_png(0.5)).unwrap(), "2_grain.png");
+    let dest_existing = execute(&mut target, "layer.add.image", &json!({"name": "grain.png"})).unwrap()["layer"].as_u64().unwrap();
+    let dest_missing = execute(&mut target, "layer.add.image", &json!({"name": "2_grain.png"})).unwrap()["layer"].as_u64().unwrap();
+    execute(&mut target, "resource.remove", &json!({"name": "2_grain.png"})).unwrap();
+    assert_eq!(fill_image_name(&target, dest_missing, Channel::BaseColor), Some("2_grain.png"));
+    assert!(!target.doc.resources.contains_key("2_grain.png"));
+
+    // Incoming smart material holds `grain.png` (bright) on BaseColor and references a removed `3_grain.png` on Roughness
+    let mut source = plane_session();
+    assert_eq!(source.import_resource_bytes("grain.png", solid_png(0.8)).unwrap(), "grain.png");
+    assert_eq!(source.import_resource_bytes("3_grain.png", solid_png(0.5)).unwrap(), "3_grain.png");
+    let src_layer = LayerId(execute(&mut source, "layer.add.fill", &Value::Null).unwrap()["layer"].as_u64().unwrap());
+    execute(&mut source, "layer.fill.set", &json!({"layer": src_layer.0, "channel": "baseColor", "image": "grain.png"})).unwrap();
+    execute(&mut source, "layer.fill.set", &json!({"layer": src_layer.0, "channel": "roughness", "image": "3_grain.png"})).unwrap();
+    execute(&mut source, "resource.remove", &json!({"name": "3_grain.png"})).unwrap();
+    let incoming_tcmat = source.smart_material_bytes(src_layer, "IncomingGrain").unwrap();
+
+    let added = target.add_smart_material_bytes(&incoming_tcmat).unwrap();
+    assert_eq!(fill_image_name(&target, dest_existing, Channel::BaseColor), Some("grain.png"));
+    assert_eq!(fill_image_name(&target, dest_missing, Channel::BaseColor), Some("2_grain.png"));
+    assert_eq!(fill_image_name(&target, added.0, Channel::Roughness), Some("3_grain.png"), "incoming missing reference stays missing");
+    assert_eq!(fill_image_name(&target, added.0, Channel::BaseColor), Some("4_grain.png"), "collision skips both destination and incoming missing references");
+    assert!(!target.doc.resources.contains_key("2_grain.png") && !target.images.contains_key("2_grain.png"));
+    assert!(!target.doc.resources.contains_key("3_grain.png") && !target.images.contains_key("3_grain.png"));
+    assert!((target.images["grain.png"].sample_nearest(0.5, 0.5)[0] - 0.2).abs() < 1e-3);
+    assert!((target.images["4_grain.png"].sample_nearest(0.5, 0.5)[0] - 0.8).abs() < 1e-3);
+
+    // Identical-byte reuse of an existing destination resource still works
+    let mut identical_source = plane_session();
+    assert_eq!(identical_source.import_resource_bytes("grain.png", dark_grain).unwrap(), "grain.png");
+    let identical_layer = LayerId(execute(&mut identical_source, "layer.add.image", &json!({"name": "grain.png"})).unwrap()["layer"].as_u64().unwrap());
+    let identical_tcmat = identical_source.smart_material_bytes(identical_layer, "SameGrain").unwrap();
+    let resources_before = target.doc.resources.len();
+    let reused = target.add_smart_material_bytes(&identical_tcmat).unwrap();
+    assert_eq!(fill_image_name(&target, reused.0, Channel::BaseColor), Some("grain.png"));
+    assert_eq!(target.doc.resources.len(), resources_before, "identical bytes reuse existing resource");
+
+    // A destination layer referencing a missing `orphan.png` blocks an incoming `orphan.png` from taking that exact name
+    assert_eq!(target.import_resource_bytes("orphan.png", solid_png(0.3)).unwrap(), "orphan.png");
+    let dest_orphan = execute(&mut target, "layer.add.image", &json!({"name": "orphan.png"})).unwrap()["layer"].as_u64().unwrap();
+    execute(&mut target, "resource.remove", &json!({"name": "orphan.png"})).unwrap();
+    let mut orphan_source = plane_session();
+    assert_eq!(orphan_source.import_resource_bytes("orphan.png", solid_png(0.9)).unwrap(), "orphan.png");
+    let orphan_layer = LayerId(execute(&mut orphan_source, "layer.add.image", &json!({"name": "orphan.png"})).unwrap()["layer"].as_u64().unwrap());
+    let orphan_tcmat = orphan_source.smart_material_bytes(orphan_layer, "IncomingOrphan").unwrap();
+    let added_orphan = target.add_smart_material_bytes(&orphan_tcmat).unwrap();
+    assert_eq!(fill_image_name(&target, dest_orphan, Channel::BaseColor), Some("orphan.png"));
+    assert_eq!(fill_image_name(&target, added_orphan.0, Channel::BaseColor), Some("2_orphan.png"));
+    assert!(!target.doc.resources.contains_key("orphan.png") && !target.images.contains_key("orphan.png"));
+}
+
+#[test]
+fn triplanar_generator_texture_keeps_whole_atlas_after_two_tile_replacement() {
+    let mut session = Session::new_project("TriplanarGeneratorTiled", primitives::udim_plane(), "builtin:udim_plane", None, RESOLUTION).unwrap();
+    execute(&mut session, "bake.run", &json!({"resolution": 16, "maps": ["ambientOcclusion"], "dilation": 0, "ao": {"rays": 4}})).unwrap();
+    let original = session.baked_map_resource_name(0, BakedMap::AmbientOcclusion).unwrap().to_string();
+
+    // Give the two UDIM halves distinct values (left 1001 = 40/255, right 1002 = 220/255)
+    let tile_width = 16usize;
+    let atlas_width = tile_width * 2;
+    let atlas_height = 16usize;
+    let low_value = 40.0 / 255.0;
+    let high_value = 220.0 / 255.0;
+    let mut atlas = vec![0.0f32; atlas_width * atlas_height];
+    for y in 0..atlas_height {
+        for x in 0..atlas_width {
+            atlas[y * atlas_width + x] = if x < tile_width { low_value } else { high_value };
+        }
+    }
+    let baked = session.doc.baked.get_mut(&0).unwrap();
+    baked.resolution = atlas_width as u32;
+    baked.maps.insert(BakedMap::AmbientOcclusion, std::sync::Arc::new(atlas));
+    session.sync_images();
+
+    // UV fill on Metallic still converts to ImageTiles; generator triplanar texture on BaseColor mask keeps Source::Image
+    let uv_layer = execute(&mut session, "layer.add.image", &json!({"name": original, "channel": "metallic"})).unwrap()["layer"].as_u64().unwrap();
+
+    let base = execute(&mut session, "layer.add.fill", &Value::Null).unwrap()["layer"].as_u64().unwrap();
+    execute(&mut session, "layer.fill.set", &json!({"layer": base, "channel": "baseColor", "color": [0.0, 0.0, 0.0]})).unwrap();
+
+    let masked = execute(&mut session, "layer.add.fill", &Value::Null).unwrap()["layer"].as_u64().unwrap();
+    execute(&mut session, "layer.fill.set", &json!({"layer": masked, "channel": "baseColor", "color": [1.0, 1.0, 1.0]})).unwrap();
+    execute(&mut session, "mask.add.black", &json!({"layer": masked})).unwrap();
+    let effect = execute(&mut session, "effect.add.generator", &json!({"layer": masked, "generator": "ambientOcclusion"})).unwrap()["effect"].as_u64().unwrap();
+    execute(
+        &mut session,
+        "effect.set",
+        &json!({
+            "effect": effect,
+            "useTexture": true,
+            "textureOpacity": 1.0,
+            "textureBlend": "normal",
+            "textureTriplanar": true,
+            "textureScale": 2.0,
+            "input": "texture",
+            "inputImage": original
+        }),
+    )
+    .unwrap();
+    session.update();
+
+    let (width, height) = session.caches[0].size;
+    let capture = |session: &Session| -> Vec<f32> {
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.push(session.caches[0].composite.value(Channel::BaseColor, x, y)[0]);
+            }
+        }
+        pixels
+    };
+    let before = capture(&session);
+    let before_slice = before.as_slice();
+    let tile_1001_pixels = (0..height).flat_map(|y| (0..width / 2).map(move |x| before_slice[(y * width + x) as usize]));
+    assert!(
+        tile_1001_pixels.clone().any(|value| value < 0.3) && tile_1001_pixels.clone().any(|value| value > 0.7),
+        "triplanar generator texture must sample both halves of the atlas within tile 1001"
+    );
+
+    let dir = std::env::temp_dir().join(format!("texturecraft-triplanar-gen-tiled-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tile_1001 = dir.join("Plane_ao.1001.png");
+    let tile_1002 = dir.join("Plane_ao.1002.png");
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 40, 40, 255])).save(&tile_1001).unwrap();
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([220, 220, 220, 255])).save(&tile_1002).unwrap();
+
+    execute(&mut session, "textureSet.meshMap.import", &json!({"files": [{"path": tile_1001.to_str().unwrap()}, {"path": tile_1002.to_str().unwrap()}]}))
+        .unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+
+    let EffectKind::Generator(generator) = &session.doc.project.effect(LayerId(effect)).unwrap().1.kind else {
+        panic!("expected generator effect");
+    };
+    let Some(Source::Image { name: preserved_name, .. }) = generator.texture.as_ref().and_then(|texture| texture.source.as_ref()) else {
+        panic!("triplanar generator texture must keep Source::Image: {:?}", generator.texture);
+    };
+    let preserved_name = preserved_name.clone();
+    assert!(session.doc.resources.contains_key(&preserved_name), "preserved whole-atlas resource is stored");
+    assert!(session.images.contains_key(&preserved_name), "preserved whole-atlas resource is decoded");
+
+    let LayerKind::Fill(uv_fill) = &session.doc.project.layers[&LayerId(uv_layer)].kind else { panic!("expected UV fill") };
+    assert!(
+        matches!(uv_fill.sources.get(&Channel::Metallic), Some(Source::ImageTiles { tiles, .. }) if tiles.contains_key(&1001) && tiles.contains_key(&1002)),
+        "UV fill still upgrades to ImageTiles: {:?}",
+        uv_fill.sources.get(&Channel::Metallic)
+    );
+
+    session.update();
+    let after = capture(&session);
+    let max_diff = before.iter().zip(&after).map(|(want, got)| (want - got).abs()).fold(0.0f32, f32::max);
+    assert!(max_diff < 1e-3, "triplanar generator mask output changed after two-tile replacement: max diff {max_diff}");
+
+    execute(&mut session, "edit.undo", &Value::Null).unwrap();
+    let EffectKind::Generator(undone_generator) = &session.doc.project.effect(LayerId(effect)).unwrap().1.kind else {
+        panic!("expected generator effect");
+    };
+    assert_eq!(undone_generator.texture.as_ref().and_then(|texture| texture.source.as_ref()), Some(&Source::image(original.clone())));
+    assert!(session.is_baked_map_resource(&original));
+    session.update();
+    let undone = capture(&session);
+    let undo_diff = before.iter().zip(&undone).map(|(want, got)| (want - got).abs()).fold(0.0f32, f32::max);
+    assert!(undo_diff < 1e-4, "undo restores the original triplanar generator output: max diff {undo_diff}");
 }

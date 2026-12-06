@@ -245,6 +245,7 @@ impl Session {
             baked: BTreeMap::new(),
             resources: BTreeMap::new(),
             painted_regions: Default::default(),
+            preserved_atlases: BTreeMap::new(),
         };
 
         let label = src.project.texture_sets.first().map(|t| t.name.clone()).unwrap_or_default();
@@ -264,7 +265,7 @@ impl Session {
                     renames.insert(name.clone(), taken);
                 }
             }
-            crate::baked_image_entry::retarget_baked_map_references(&before, &mut s.doc);
+            s.retarget_baked_map_references(&before);
             let mut new = copy_mask(&src, &mask, &mut s.doc, size)?;
             if !renames.is_empty() {
                 let remap = |name: &str| renames.get(name).map(String::as_str);

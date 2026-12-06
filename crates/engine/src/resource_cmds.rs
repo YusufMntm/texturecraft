@@ -106,7 +106,7 @@ impl Session {
         self.edit("Import resource", |session| {
             let before = session.doc.clone();
             let name = session.add_image_resource_prefixed(prefix, file_name, bytes)?;
-            crate::baked_image_entry::retarget_baked_map_references(&before, &mut session.doc);
+            session.retarget_baked_map_references(&before);
             Ok(name)
         })
     }
@@ -286,7 +286,7 @@ fn import_file_within(s: &mut Session, path: &str, prefix: &str, budget: u64) ->
         let before = session.doc.clone();
         let name = session.add_image_resource_prefixed(prefix, path, bytes)?;
         session.doc.project.resource_sources.insert(name.clone(), source);
-        crate::baked_image_entry::retarget_baked_map_references(&before, &mut session.doc);
+        session.retarget_baked_map_references(&before);
         Ok(name)
     })
 }
@@ -363,7 +363,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
         let before = s.doc.clone();
         s.doc.resources.remove(&name);
         s.doc.project.resource_sources.remove(&name);
-        crate::baked_image_entry::retarget_baked_map_references(&before, &mut s.doc);
+        s.retarget_baked_map_references(&before);
         Ok(())
     })?;
     s.sync_images();
@@ -440,7 +440,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(command, format!("`{name}` is used somewhere it can't be renamed")));
         }
 
-        crate::baked_image_entry::retarget_baked_map_references(&before, &mut s.doc);
+        s.retarget_baked_map_references(&before);
         Ok(())
     })?;
 
@@ -613,7 +613,9 @@ pub(crate) fn replace_with_tiled_references(project: &mut Project, replacements:
                     }
                 }
                 EffectKind::Generator(generator) => {
-                    for source in generator.sources_mut() {
+                    // Only mesh-map override inputs read through `Source::ImageTiles`; texture, custom grunge,
+                    // micro details and Grayscale Conversion require `Source::Image` for their own samplers
+                    for source in generator.inputs.values_mut() {
                         upgrade(source);
                     }
                 }
@@ -666,7 +668,7 @@ fn remove_unused(session: &mut Session, _: &Value) -> Result<Value> {
                 session.doc.resources.remove(name);
                 session.doc.project.resource_sources.remove(name);
             }
-            crate::baked_image_entry::retarget_baked_map_references(&before, &mut session.doc);
+            session.retarget_baked_map_references(&before);
 
             Ok(())
         })?;

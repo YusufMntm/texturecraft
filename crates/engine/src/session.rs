@@ -35,6 +35,10 @@ pub struct Document {
     /// Skew and cage paint bounds since each set's last Auto-rebake. Undo restores the bounds
     /// with their maps. The project file omits these bounds.
     pub(crate) painted_regions: BTreeMap<usize, crate::bake::PaintedRegion>,
+    /// Whole-atlas resource names saved when a UV-tiled baked mesh map was replaced by per-tile
+    /// imports. Undo restores this mapping so live selections follow it without layer references.
+    /// The project file omits this mapping.
+    pub(crate) preserved_atlases: BTreeMap<(usize, texturecraft_core::BakedMap), String>,
 }
 
 mod display_stroke_end;
@@ -851,6 +855,7 @@ impl Session {
                 baked: BTreeMap::new(),
                 resources: BTreeMap::new(),
                 painted_regions: Default::default(),
+                preserved_atlases: BTreeMap::new(),
             },
             mesh,
             mesh_source,

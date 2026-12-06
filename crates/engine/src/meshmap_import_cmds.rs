@@ -109,7 +109,7 @@ fn import_with_budget(s: &mut Session, p: &Value, max_bytes: u64) -> Result<Valu
             reserve_bytes(&mut remaining_bytes, map_bytes)?;
             use_images(s, CMD, *ts, *map, &images)?;
         }
-        crate::baked_image_entry::retarget_baked_map_references(&before, &mut s.doc);
+        s.retarget_baked_map_references(&before);
         Ok(assigned)
     });
 

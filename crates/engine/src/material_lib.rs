@@ -90,6 +90,7 @@ pub(crate) fn one_set_document(src_set: &TextureSet, name: &str) -> Document {
         baked: BTreeMap::new(),
         resources: BTreeMap::new(),
         painted_regions: Default::default(),
+        preserved_atlases: BTreeMap::new(),
     }
 }
 
@@ -200,25 +201,32 @@ impl Session {
             stroke_replays: Default::default(),
             baked: BTreeMap::new(),
             painted_regions: Default::default(),
+            preserved_atlases: BTreeMap::new(),
             resources,
         };
 
         let id = self.edit("Add smart material", |s| {
-            // An image whose name the project already uses for other bytes or a live baked map comes in under a unique name
+            // An image whose name the project already uses for other bytes, a live baked map, or a referenced (even missing) image comes in under a unique name
             let before = s.doc.clone();
+            let destination_referenced: HashSet<String> = crate::resource_cmds::project_images(&s.doc.project).into_iter().collect();
+            let mut incoming_used = Vec::new();
+            images_used(&source.project, root, &mut incoming_used, 0);
+            let incoming_referenced: HashSet<String> = incoming_used.into_iter().chain(source.resources.keys().cloned()).collect();
             let mut renames = BTreeMap::new();
             for (name, bytes) in &source.resources {
                 let taken = crate::resource_cmds::unique_resource_name(name.clone(), |candidate| {
-                    s.doc.resources.get(candidate).is_some_and(|have| have != bytes)
-                        || s.baked_images.contains_key(candidate)
-                        || (candidate != name && source.resources.contains_key(candidate))
+                    let destination_conflict = match s.doc.resources.get(candidate) {
+                        Some(have) => have != bytes,
+                        None => destination_referenced.contains(candidate),
+                    };
+                    destination_conflict || s.baked_images.contains_key(candidate) || (candidate != name && incoming_referenced.contains(candidate))
                 });
                 s.doc.resources.entry(taken.clone()).or_insert_with(|| Arc::clone(bytes));
                 if taken != *name {
                     renames.insert(name.clone(), taken);
                 }
             }
-            crate::baked_image_entry::retarget_baked_map_references(&before, &mut s.doc);
+            s.retarget_baked_map_references(&before);
             if !renames.is_empty() {
                 crate::resource_cmds::rename_references_with(&mut source.project, |name| renames.get(name).map(String::as_str));
             }
