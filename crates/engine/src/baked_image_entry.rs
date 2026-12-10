@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Weak};
 
 use texturecraft_compose::ImageRes;
-use texturecraft_core::{BakedMap, Project};
+use texturecraft_core::{BakedMap, Project, TileGrid};
 
 use crate::baked_map_transitions::BakedMapTransitions;
 use crate::session::Document;
@@ -19,6 +19,8 @@ pub(crate) struct BakedImageEntry {
     pub width: u32,
     pub height: u32,
     pub bytes: usize,
+    /// UV tile layout the decoded per-tile slices were built for (empty for single-tile sets)
+    pub uv_tiles: Vec<u32>,
     /// Weak pointer to the baked buffer so unchanged maps keep their [`ImageRes`]
     pub source: Weak<Vec<f32>>,
     /// Weak pointer to the decoded [`ImageRes`] so stale baked entries do not evict user imports
@@ -149,8 +151,46 @@ fn preserved_atlas_name(old_name: &str, current_baked: &HashSet<String>, remaini
     })
 }
 
-/// Expand a baked 1- or 3-component float map into a decoded [`ImageRes`]
-fn baked_map_to_image(width: u32, height: u32, components: usize, data: &[f32]) -> Option<Arc<ImageRes>> {
+/// Slice a uniform multi-tile bake atlas into one [`ImageRes`] per UDIM tile in `uv_tiles`
+fn slice_baked_tiles(width: u32, height: u32, rgba: &[[f32; 4]], grid: TileGrid, uv_tiles: &[u32]) -> Option<BTreeMap<u32, Arc<ImageRes>>> {
+    if grid.cols <= 1 && grid.rows <= 1 {
+        return Some(BTreeMap::new());
+    }
+
+    if !width.is_multiple_of(grid.cols) || !height.is_multiple_of(grid.rows) {
+        return Some(BTreeMap::new());
+    }
+
+    let tile_width = width / grid.cols;
+    let tile_height = height / grid.rows;
+    let tile_texels = usize::try_from(tile_width).ok()?.checked_mul(usize::try_from(tile_height).ok()?)?;
+    if tile_texels == 0 {
+        return Some(BTreeMap::new());
+    }
+
+    let atlas_width = usize::try_from(width).ok()?;
+    let block_width = usize::try_from(tile_width).ok()?;
+    let block_height = usize::try_from(tile_height).ok()?;
+    let mut tiles = BTreeMap::new();
+    for &udim in uv_tiles {
+        let Some((block_column, block_row)) = grid.block(udim) else { continue };
+        let origin_x = usize::try_from(block_column).ok()?.checked_mul(block_width)?;
+        let origin_y = usize::try_from(block_row).ok()?.checked_mul(block_height)?;
+        let mut tile_rgba = Vec::new();
+        tile_rgba.try_reserve_exact(tile_texels).ok()?;
+        for row in 0..block_height {
+            let start = (origin_y + row).checked_mul(atlas_width)?.checked_add(origin_x)?;
+            let end = start.checked_add(block_width)?;
+            tile_rgba.extend_from_slice(rgba.get(start..end)?);
+        }
+        tiles.insert(udim, Arc::new(ImageRes::new(tile_width, tile_height, tile_rgba, true)));
+    }
+
+    Some(tiles)
+}
+
+/// Expand a baked 1- or 3-component float map into a decoded [`ImageRes`], attaching per-tile UDIM slices when `tile_layout` covers multiple tiles
+fn baked_map_to_image(width: u32, height: u32, components: usize, data: &[f32], tile_layout: Option<(TileGrid, &[u32])>) -> Option<Arc<ImageRes>> {
     let texel_count = usize::try_from(width).ok()?.checked_mul(usize::try_from(height).ok()?)?;
     if texel_count == 0 || data.len() < texel_count.checked_mul(components)? {
         return None;
@@ -168,12 +208,20 @@ fn baked_map_to_image(width: u32, height: u32, components: usize, data: &[f32]) 
         }
     }
 
+    let tiles = match tile_layout {
+        Some((grid, uv_tiles)) => slice_baked_tiles(width, height, &rgba, grid, uv_tiles)?,
+        None => BTreeMap::new(),
+    };
+
     // Stored data maps display as-is in previews, 2D/3D image views and BaseColor fills, and stay out of HDR environments
-    Some(Arc::new(ImageRes::new(width, height, rgba, true)))
+    Some(Arc::new(ImageRes::new(width, height, rgba, true).with_tiles(tiles)))
 }
 
-fn same_baked_buffer(previous: &BakedImageEntry, width: u32, height: u32, data: &Arc<Vec<f32>>) -> bool {
-    previous.width == width && previous.height == height && previous.source.upgrade().is_some_and(|existing| Arc::ptr_eq(&existing, data))
+fn same_baked_buffer(previous: &BakedImageEntry, width: u32, height: u32, uv_tiles: &[u32], data: &Arc<Vec<f32>>) -> bool {
+    previous.width == width
+        && previous.height == height
+        && previous.uv_tiles == uv_tiles
+        && previous.source.upgrade().is_some_and(|existing| Arc::ptr_eq(&existing, data))
 }
 
 impl Session {
@@ -218,9 +266,12 @@ impl Session {
             let Some(baked) = self.doc.baked.get(&texture_set) else { continue };
             let Some(data) = baked.maps.get(&map) else { continue };
             let height = baked.height(map);
+            let set = self.doc.project.texture_sets.get(texture_set);
+            let uv_tiles = set.map(|set| set.uv_tiles.as_slice()).unwrap_or_default();
+            let tile_layout = set.and_then(|set| set.tile_grid().map(|grid| (grid, set.uv_tiles.as_slice())));
 
             if let Some(previous) = self.baked_images.get(&name)
-                && same_baked_buffer(previous, baked.resolution, height, data)
+                && same_baked_buffer(previous, baked.resolution, height, uv_tiles, data)
                 && previous.image.upgrade().is_some_and(|existing| self.images.get(&name).is_some_and(|current| Arc::ptr_eq(current, &existing)))
             {
                 next_entries.insert(name, BakedImageEntry { texture_set, map, ..previous.clone() });
@@ -231,10 +282,10 @@ impl Session {
             let moved_image = self
                 .baked_images
                 .values()
-                .find_map(|previous| same_baked_buffer(previous, baked.resolution, height, data).then(|| previous.image.upgrade()).flatten());
+                .find_map(|previous| same_baked_buffer(previous, baked.resolution, height, uv_tiles, data).then(|| previous.image.upgrade()).flatten());
             let image = match moved_image {
                 Some(existing) => Some(existing),
-                None => baked_map_to_image(baked.resolution, height, map.components(), data),
+                None => baked_map_to_image(baked.resolution, height, map.components(), data, tile_layout),
             };
             let Some(image) = image else {
                 self.log.warn(crate::log::LIBRARY_SOURCE, format!("baked map resource {name}: out of memory"));
@@ -256,6 +307,7 @@ impl Session {
                     width: baked.resolution,
                     height,
                     bytes: data.len().saturating_mul(std::mem::size_of::<f32>()),
+                    uv_tiles: uv_tiles.to_vec(),
                     source: Arc::downgrade(data),
                     image: Arc::downgrade(&image),
                 },

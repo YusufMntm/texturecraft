@@ -1086,3 +1086,112 @@ fn triplanar_generator_texture_keeps_whole_atlas_after_two_tile_replacement() {
     let undo_diff = before.iter().zip(&undone).map(|(want, got)| (want - got).abs()).fold(0.0f32, f32::max);
     assert!(undo_diff < 1e-4, "undo restores the original triplanar generator output: max diff {undo_diff}");
 }
+
+#[test]
+fn fresh_bake_on_two_tile_udim_exposes_one_resource_and_samples_each_tile() {
+    let mut session = Session::new_project("TwoTileFresh", primitives::udim_plane(), "builtin:udim_plane", None, RESOLUTION).unwrap();
+    assert_eq!(session.doc.project.texture_sets[0].uv_tiles, [1001, 1002]);
+
+    // Build a stepped high-poly mesh: recessed over tile 1001 (x < 0) and raised over tile 1002 (x > 0)
+    let low = session.source_mesh();
+    let mut high_obj = String::from("o High\n");
+    for position in &low.positions {
+        let offset_y = if position.x < 0.0 { -0.06 } else { 0.06 };
+        high_obj += &format!("v {} {} {}\n", position.x, position.y + offset_y, position.z);
+    }
+    for triangle in low.indices.as_chunks::<3>().0 {
+        high_obj += &format!("f {} {} {}\n", triangle[0] + 1, triangle[1] + 1, triangle[2] + 1);
+    }
+    session.add_high_poly_bytes("stepped.obj", high_obj.into_bytes()).unwrap();
+
+    execute(&mut session, "bake.run", &json!({"resolution": 32, "maps": ["height", "position"], "dilation": 0, "maxFrontal": 0.1, "maxRear": 0.1})).unwrap();
+
+    // Each baked map shows up once in resource.list and in the picker store, not once per tile
+    let expected = ["Plane_height", "Plane_position"];
+    assert_eq!(listed_names(&mut session), expected);
+    assert_eq!(session.image_resource_names(), expected);
+    assert_eq!(session.images.len(), expected.len());
+
+    let (width, height) = session.caches[0].size;
+    let block_scales = session.doc.project.texture_sets[0].block_scales();
+    let baked = session.baked(0).expect("baked maps exist").clone();
+    let sample_points = [
+        ("tile 1001 left quarter", width / 8, height / 2),
+        ("tile 1001 right quarter", 3 * width / 8, height / 2),
+        ("tile 1002 left quarter", 5 * width / 8, height / 2),
+        ("tile 1002 center", 3 * width / 4, height / 2),
+        ("tile 1002 right quarter", 7 * width / 8, height / 2),
+    ];
+    let baked_1001 = baked.sample_working(BakedMap::Height, width / 8, height / 2, (width, height), &block_scales).unwrap()[0];
+    let baked_1002 = baked.sample_working(BakedMap::Height, 5 * width / 8, height / 2, (width, height), &block_scales).unwrap()[0];
+    assert!(baked_1002 - baked_1001 > 0.4, "baked height must clearly separate tiles 1001 ({baked_1001}) and 1002 ({baked_1002})");
+
+    // Fill layer using the baked resources samples the matching tile for every part of the mesh
+    let fill = execute(&mut session, "layer.add.fill", &Value::Null).unwrap()["layer"].as_u64().unwrap();
+    execute(&mut session, "layer.fill.set", &json!({"layer": fill, "channel": "roughness", "image": "Plane_height"})).unwrap();
+    execute(&mut session, "layer.fill.set", &json!({"layer": fill, "channel": "baseColor", "image": "Plane_position"})).unwrap();
+    session.update();
+    for (label, x, y) in sample_points {
+        let want_height = baked.sample_working(BakedMap::Height, x, y, (width, height), &block_scales).unwrap()[0];
+        let got_height = session.caches[0].composite.value(Channel::Roughness, x, y)[0];
+        assert!((got_height - want_height).abs() < 0.03, "fill roughness at {label}: got {got_height}, want {want_height}");
+
+        // Position is stored linear, while BaseColor linearizes sRGB-flagged images; compare the red channel's tile side
+        let got_red = session.caches[0].composite.value(Channel::BaseColor, x, y)[0];
+        if x < width / 2 {
+            assert!(got_red < 0.25, "fill baseColor position X at {label} must stay on tile 1001: got {got_red}");
+        } else {
+            assert!(got_red > 0.25, "fill baseColor position X at {label} must stay on tile 1002: got {got_red}");
+        }
+    }
+
+    // Reopening a saved project keeps one resource per map and per-tile sampling
+    let mut reopened = Session::from_project_bytes(&session.to_project_bytes().unwrap()).unwrap();
+    assert_eq!(listed_names(&mut reopened), expected);
+    assert_eq!(reopened.image_resource_names(), expected);
+    reopened.update();
+    let reopened_1001 = reopened.caches[0].composite.value(Channel::Roughness, 3 * width / 8, height / 2)[0];
+    let reopened_1002 = reopened.caches[0].composite.value(Channel::Roughness, 5 * width / 8, height / 2)[0];
+    assert!((reopened_1001 - baked_1001).abs() < 0.03, "reopened fill roughness on tile 1001: got {reopened_1001}, want {baked_1001}");
+    assert!((reopened_1002 - baked_1002).abs() < 0.03, "reopened fill roughness on tile 1002: got {reopened_1002}, want {baked_1002}");
+
+    // Mask fill, filter input, and generator input picking the baked map also read the matching tile
+    let base = execute(&mut session, "layer.add.fill", &Value::Null).unwrap()["layer"].as_u64().unwrap();
+    execute(&mut session, "layer.fill.set", &json!({"layer": base, "channel": "baseColor", "color": [0.0, 0.0, 0.0]})).unwrap();
+
+    let masked = execute(&mut session, "layer.add.fill", &Value::Null).unwrap()["layer"].as_u64().unwrap();
+    execute(&mut session, "layer.fill.set", &json!({"layer": masked, "channel": "baseColor", "color": [1.0, 1.0, 1.0]})).unwrap();
+    execute(&mut session, "mask.add.bitmap", &json!({"layer": masked, "image": "Plane_height"})).unwrap();
+    session.update();
+    let mask_1001 = session.caches[0].composite.value(Channel::BaseColor, 3 * width / 8, height / 2)[0];
+    let mask_1002 = session.caches[0].composite.value(Channel::BaseColor, 5 * width / 8, height / 2)[0];
+    assert!((mask_1001 - baked_1001).abs() < 0.03, "bitmap mask on tile 1001: got {mask_1001}, want {baked_1001}");
+    assert!((mask_1002 - baked_1002).abs() < 0.03, "bitmap mask on tile 1002: got {mask_1002}, want {baked_1002}");
+
+    // Filter custom input (Grayscale Conversion) reading the baked map
+    let filter_layer = execute(&mut session, "layer.add.fill", &Value::Null).unwrap()["layer"].as_u64().unwrap();
+    execute(&mut session, "mask.add.white", &json!({"layer": filter_layer})).unwrap();
+    let filter_effect =
+        execute(&mut session, "effect.add.filter", &json!({"layer": filter_layer, "target": "mask", "filter": "grayscale", "channelInput": "customInput"}))
+            .unwrap()["effect"]
+            .as_u64()
+            .unwrap();
+    execute(&mut session, "layer.fill.set", &json!({"effect": filter_effect, "input": "customInput", "image": "Plane_height"})).unwrap();
+    session.update();
+    let filter_1001 = session.mask_at(LayerId(filter_layer), &[(3 * width / 8, height / 2)]).unwrap()[0];
+    let filter_1002 = session.mask_at(LayerId(filter_layer), &[(5 * width / 8, height / 2)]).unwrap()[0];
+    assert!(filter_1002 - filter_1001 > 0.3, "filter input must sample tile 1002 ({filter_1002}) higher than tile 1001 ({filter_1001})");
+
+    // Generator mesh-map override input reading the baked map
+    let gen_layer = execute(&mut session, "layer.add.fill", &Value::Null).unwrap()["layer"].as_u64().unwrap();
+    execute(&mut session, "mask.add.black", &json!({"layer": gen_layer})).unwrap();
+    let gen_effect =
+        execute(&mut session, "effect.add.generator", &json!({"layer": gen_layer, "generator": "ambientOcclusion", "invert": false})).unwrap()["effect"]
+            .as_u64()
+            .unwrap();
+    execute(&mut session, "effect.set", &json!({"effect": gen_effect, "input": "ambientOcclusion", "inputImage": "Plane_height"})).unwrap();
+    session.update();
+    let gen_1001 = session.mask_at(LayerId(gen_layer), &[(3 * width / 8, height / 2)]).unwrap()[0];
+    let gen_1002 = session.mask_at(LayerId(gen_layer), &[(5 * width / 8, height / 2)]).unwrap()[0];
+    assert!(gen_1002 - gen_1001 > 0.3, "generator input must sample tile 1002 ({gen_1002}) higher than tile 1001 ({gen_1001})");
+}
