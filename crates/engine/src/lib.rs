@@ -63,7 +63,7 @@ mod mask_owner;
 mod mask_preview_pixel;
 pub mod material_lib;
 mod material_overview;
-pub use material_overview::{MaterialOverview, OverviewSnapshot};
+pub use material_overview::{HistogramInput, HistogramRequest, MaterialOverview, OverviewSnapshot, PanelHistogram};
 mod material_preview_pixel;
 pub mod materials;
 pub mod materialx_cmds;
@@ -95,6 +95,8 @@ pub mod preview;
 mod procedural_params;
 pub mod project_cmds;
 pub mod quick_mask;
+#[cfg(not(target_arch = "wasm32"))]
+mod worker_admission;
 // Reloading resource files reads paths on native targets only
 #[cfg(not(target_arch = "wasm32"))]
 mod reloaded_file;

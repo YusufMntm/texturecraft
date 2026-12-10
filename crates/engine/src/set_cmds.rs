@@ -270,6 +270,9 @@ impl ResizeTask {
         let cache = (crate::session::uv_layout(&old) == crate::session::uv_layout(set)).then(|| SetCache::new(&mesh, set)).transpose()?;
         let cache_built = Instant::now();
         if let Some(cache) = &cache {
+            if crate::log::gpu_diagnostics_enabled() && !replay.is_empty() {
+                log.performance(format!("GPU trace stroke history replay started for texture set {}", ts + 1));
+            }
             let replayed = replay.run(&mut doc.pixels, &mut doc.stroke_replays, &cache.gbuf, &scene, progress)?;
             if replayed > 0 {
                 log.performance(format!("Replayed {replayed} recorded paint strokes in {} ms", cache_built.elapsed().as_millis()));
@@ -381,9 +384,11 @@ fn channel(s: &mut Session, p: &Value, add: bool) -> Result<Value> {
         if add {
             return add_channel(s, ts, c);
         }
+
         if c == Channel::BaseColor {
             return Err(bad("textureSet.channel.remove", "base color can't be removed"));
         }
+
         s.doc.project.texture_set_mut(ts)?.channels.retain(|(x, _)| *x != c);
         Ok(())
     })?;
@@ -673,7 +678,7 @@ mod tests {
         crate::execute(&mut s, "textureSet.channel.format", &json!({"ts": 1, "channel": "roughness", "format": "L8"})).unwrap();
         crate::execute(&mut s, "textureSet.channels", &json!({"ts": 1, "add": ["user7", "coatTangent"]})).unwrap();
         let settings =
-            json!({"ts": 1, "normalMixing": "replace", "aoMixing": "none", "heightToNormal": "sharp", "uvPadding": "2d", "description": "Ünïcode 説明"});
+            json!({"ts": 1, "normalMixing": "replace", "aoMixing": "none", "heightToNormal": "sharp", "uvPadding": "3d", "description": "Ünïcode 説明"});
         crate::execute(&mut s, "textureSet.settings", &settings).unwrap();
         let inspect = |s: &mut Session, ts: usize| crate::execute(s, "textureSet.inspect", &json!({"ts": ts})).unwrap();
         let (first, second) = (inspect(&mut s, 0), inspect(&mut s, 1));
@@ -759,16 +764,16 @@ mod tests {
         let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 512).unwrap();
         let mode = |s: &Session| crate::inspect::texture_set(s, 1)["uvPadding"].clone();
         let crosses_seams = |s: &Session| !s.caches[1].dilation.maps().crossed.is_empty();
-        assert_eq!((mode(&s), crosses_seams(&s)), (json!("3d"), true));
+        assert_eq!((mode(&s), crosses_seams(&s)), (json!("2d"), false), "new sets pad from island edges");
         s.update();
 
-        crate::execute(&mut s, "textureSet.settings", &json!({"ts": 1, "uvPadding": "2d"})).unwrap();
-        assert_eq!((mode(&s), crosses_seams(&s)), (json!("2d"), false));
+        crate::execute(&mut s, "textureSet.settings", &json!({"ts": 1, "uvPadding": "3d"})).unwrap();
+        assert_eq!((mode(&s), crosses_seams(&s)), (json!("3d"), true));
         assert!(!s.caches[1].dirty.is_empty(), "the set recomposites with its new padding");
         assert!(crate::execute(&mut s, "textureSet.settings", &json!({"uvPadding": "4d"})).is_err());
 
         crate::execute(&mut s, "edit.undo", &Value::Null).unwrap();
-        assert_eq!((mode(&s), crosses_seams(&s)), (json!("3d"), true));
+        assert_eq!((mode(&s), crosses_seams(&s)), (json!("2d"), false));
     }
 
     #[test]

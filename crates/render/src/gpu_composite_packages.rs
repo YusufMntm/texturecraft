@@ -51,7 +51,9 @@ const PACKAGE_SLOTS: usize = 48;
 /// `whole_rect`), after the package vec4s.
 pub(super) const WHOLE_SET: usize = PACKAGE_SLOTS + 8 * 4;
 /// Words of the band uniform.
-pub(super) const UNIFORM_WORDS: usize = INPUTS + 4;
+pub(super) const UNIFORM_WORDS: usize = BELOW_CACHE + 4;
+/// Word offset of the cached raw material, root-layer cut, and whether the band is cached.
+pub(super) const BELOW_CACHE: usize = INPUTS + 4;
 /// Tiling (`inputs` in composite.wgsl, `BandedInputs`): the first set row of the UV surface and
 /// coverage inputs, the first bake row, the bake rows per block (0: the whole bake) and the
 /// bake's full height.
@@ -258,9 +260,9 @@ pub(super) fn shader_sources(flags: ShaderFlags) -> [&'static str; 9] {
         if !flags.projection {
             ""
         } else if flags.projection_uv_images {
-            "fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return p1_uv_image_fill(layer, uv); }"
+            "const PROJECTION_FILLS: bool = true;\nfn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return p1_uv_image_fill(layer, uv); }"
         } else {
-            "fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return p1_projected_fill(layer, uv, surface); }"
+            "const PROJECTION_FILLS: bool = true;\nfn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return p1_projected_fill(layer, uv, surface); }"
         },
         pick(flags.point, point::WGSL, point::WGSL_STUB),
         pick(flags.stack, stack::WGSL, stack::WGSL_STUB),

@@ -1,19 +1,23 @@
 mod composite_pipelines;
+mod device_variants;
 mod pipeline_features;
 mod pipeline_slot;
 mod pipeline_variants;
 
 pub(super) use composite_pipelines::{CompositePipelines, shared};
+pub(crate) use device_variants::DeviceVariants;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    use std::collections::HashMap;
+
     use super::super::packages::ShaderFlags;
     use super::pipeline_features::PipelineFeatures;
     use crate::gpu_composite::{GpuCompositor, oracle};
     use crate::gpu_neighbourhood::NeighbourhoodGpu;
 
-    /// Every package stub, each package in full alone and all in full, each with and without
-    /// neighbourhood fields, plus a mask preview and a program using every other feature.
+    /// Package stubs, each full package, the UV-only projection package and all packages together,
+    /// with and without neighbourhood fields. Also covers mask preview, thumbnail and generator variants.
     fn variants() -> Vec<PipelineFeatures> {
         let mut packages = vec![ShaderFlags::default(), ShaderFlags::ALL];
         packages.extend(ShaderFlags::EACH);
@@ -25,6 +29,13 @@ mod tests {
             .collect();
         variants.push(PipelineFeatures { mask_preview: true, spatial: true, mask_effects: true, packages: ShaderFlags::ALL, ..PipelineFeatures::default() });
         variants.push(PipelineFeatures { thumb: 1, mask_effects: true, content_effects: true, ..PipelineFeatures::default() });
+        variants.extend([false, true].map(|spatial| PipelineFeatures {
+            authored_images: true,
+            content_effects: true,
+            spatial,
+            packages: ShaderFlags::UV_IMAGES_ONLY,
+            ..PipelineFeatures::default()
+        }));
 
         // Generators without authored images: Grayscale Conversion's image read is a stub
         variants.push(PipelineFeatures { generators: true, mask_effects: true, ..PipelineFeatures::default() });
@@ -112,6 +123,70 @@ mod tests {
         naga_check("neighbourhood", &NeighbourhoodGpu::source(), &NeighbourhoodGpu::ENTRY_POINTS, &[Vec::new()]);
     }
 
+    /// Count the paths from this block to the target function under full inlining.
+    fn inlined_copies(module: &naga::Module, body: &naga::Block, target: &str, memo: &mut HashMap<naga::Handle<naga::Function>, usize>) -> usize {
+        let mut copies = 0;
+
+        for statement in body.iter() {
+            copies += match statement {
+                naga::Statement::Block(block) => inlined_copies(module, block, target, memo),
+                naga::Statement::If { accept, reject, .. } => inlined_copies(module, accept, target, memo) + inlined_copies(module, reject, target, memo),
+                naga::Statement::Switch { cases, .. } => cases.iter().map(|case| inlined_copies(module, &case.body, target, memo)).sum(),
+                naga::Statement::Loop { body, continuing, .. } => inlined_copies(module, body, target, memo) + inlined_copies(module, continuing, target, memo),
+                naga::Statement::Call { function, .. } if module.functions[*function].name.as_deref() == Some(target) => 1,
+                naga::Statement::Call { function, .. } => match memo.get(function) {
+                    Some(&copies) => copies,
+                    None => {
+                        let copies = inlined_copies(module, &module.functions[*function].body, target, memo);
+                        memo.insert(*function, copies);
+                        copies
+                    }
+                },
+                _ => 0,
+            };
+        }
+
+        copies
+    }
+
+    /// Both entry points share one fill, one pattern-library call, and one generator ramp under
+    /// full inlining. The full projection package can reach the library again for symmetry copies.
+    #[test]
+    fn layer_shaders_hold_one_copy_of_the_fill_and_pattern_library() -> Result<(), String> {
+        let typical = PipelineFeatures {
+            patterns: true,
+            authored_images: true,
+            built_in_image_fills: true,
+            generators: true,
+            curvature: true,
+            sampled_generator_inputs: true,
+            spatial: true,
+            mask_effects: true,
+            content_effects: true,
+            height_mask: true,
+            anchors: true,
+            ..PipelineFeatures::default()
+        };
+
+        for features in variants().into_iter().chain([typical]) {
+            let source = features.source(true, true, true);
+            let module = naga::front::wgsl::parse_str(&source).map_err(|error| format!("{features:?}: {}", error.emit_to_string(&source)))?;
+
+            let projection = features.packages.projects_beyond_uv_images();
+            for entry in entry_points(features) {
+                let point = module.entry_points.iter().find(|point| point.name == entry).ok_or_else(|| format!("{features:?} has no {entry}"))?;
+
+                let expected_sites = [("fill_value", 1), ("value", 1 + usize::from(projection)), ("generator_ramp", 1)];
+                for (function, expected) in expected_sites {
+                    let actual = inlined_copies(&module, &point.function.body, function, &mut HashMap::new());
+                    assert_eq!(actual, expected, "{features:?} {entry} calls {function}");
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// With asynchronous compiles a new program first answers GPU_PIPELINES_PENDING, leaving the
     /// set's textures as they are, then composites once its pipelines are ready; a pre-warmed
     /// program composites at once.
@@ -136,7 +211,13 @@ mod tests {
             let mut project = Project::new("Asynchronous", "builtin:plane");
             project.texture_sets.push(TextureSet::new("Plane", 0, 64));
             let id = project.alloc_id();
-            let fill = Fill { sources: BTreeMap::from([(Channel::BaseColor, Source::Uniform([0.6, 0.3, 0.2]))]), ..Default::default() };
+            let checker = Source::Procedural {
+                pattern: texturecraft_core::Procedural::new(texturecraft_core::ProceduralKind::Checker),
+                low: [0.0; 3],
+                high: [1.0; 3],
+                ramp: Vec::new(),
+            };
+            let fill = Fill { sources: BTreeMap::from([(Channel::BaseColor, checker)]), ..Default::default() };
             let mut layer = Layer::new(id, "Fill", LayerKind::Fill(fill), &[Channel::BaseColor]);
             layer.content_effects.push(Effect::new(project.alloc_id(), EffectKind::Filter(Filter::Blur { radius, wrap: false })));
             project.insert_layer(0, layer, None, false).unwrap();
@@ -152,18 +233,38 @@ mod tests {
         gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((64, 64), 0)], 1);
         gpu.renderer.set_asynchronous_compile(true);
 
-        // Keep the workers queued until the initial progress has been observed
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let folder = tempfile::tempdir().unwrap();
         let cached = gpu.renderer.open_pipeline_cache(&gpu.device, folder.path(), "test");
         let first = program(&project(8.0));
         let compiles = gpu.renderer.pipeline_compiles();
-        pool.install(|| {
-            assert_eq!(gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &first), Err(GPU_PIPELINES_PENDING.to_string()));
-            let progress = compiles.progress().unwrap();
-            assert_eq!(progress.done, 0);
-            assert!(progress.total > progress.done, "the viewport's notice counts the queued compiles");
-        });
+
+        let sample = project(8.0);
+        let inputs = crate::gpu_preview::PreviewInputs {
+            project: &sample,
+            ts: 0,
+            pixels: &PixelStore::default(),
+            mesh: &mesh,
+            gbuf: &gbuf,
+            baked: &Default::default(),
+            images: &Default::default(),
+            shift: 0,
+            padding: None,
+        };
+        let prepared = crate::gpu_preview::PreparedPreview::maps(&inputs, &[texturecraft_compose::DisplayKind::BaseColor]).unwrap();
+
+        // Earlier jobs own this device's compile workers until we have observed the queued work
+        let unblock = compiles.device_pipelines().queue.occupy_workers();
+        let mut cold_preview = crate::gpu_preview::PreviewCompositor::for_viewport(&gpu.renderer);
+        assert!(cold_preview.run(&gpu.device, &gpu.queue, &prepared).unwrap().is_none());
+        assert!(cold_preview.compiling());
+        assert_eq!(compiles.progress(), None, "speculative preview work has no viewport notice");
+
+        assert_eq!(gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &first), Err(GPU_PIPELINES_PENDING.to_string()));
+        let progress = compiles.progress().expect("a viewport waiting on the preview's existing work shows its own notice");
+        assert!(progress.total > progress.done, "the viewport's notice counts the queued compiles");
+        assert_eq!(gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &first), Err(GPU_PIPELINES_PENDING.to_string()));
+        assert_eq!(compiles.progress(), Some(progress), "polling again counts the same wait only once");
+        drop(unblock);
 
         let started = Instant::now();
         loop {
@@ -190,6 +291,29 @@ mod tests {
                 std::thread::sleep(POLL_INTERVAL);
             }
         }
+
+        // A newly created shelf renderer uses the same device handles, including the Blur passes
+        let mut previews = crate::gpu_preview::PreviewCompositor::for_viewport(&gpu.renderer);
+        let workers = compiles.device_pipelines().queue.occupy_workers();
+        let first = previews.run(&gpu.device, &gpu.queue, &prepared).unwrap();
+        assert!(!previews.compiling(), "warm preview queued a duplicate compile");
+        drop(workers);
+
+        // The asynchronous preview may collect its copy on the next try
+        let result = match first {
+            Some(result) => result,
+            None => crate::gpu_preview::run_until_ready(&prepared, None, |prepared| previews.run(&gpu.device, &gpu.queue, prepared)).unwrap(),
+        };
+        let crate::gpu_preview::PreviewResult::Maps((extent, maps)) = result else { panic!("the preview is not display maps") };
+        assert_eq!(extent, (64, 64));
+        let viewport = gpu.renderer.display_textures()[0][texturecraft_compose::DisplayKind::BaseColor as usize];
+        let reference = crate::readback::Readback::blocking(&gpu.device, &gpu.queue, viewport).unwrap().2;
+        assert!(maps[0] == reference, "sharing filter pipelines changed the preview pixels");
+
+        let plain = project(0.0);
+        let plain_inputs = crate::gpu_preview::PreviewInputs { project: &plain, ..inputs };
+        let (_, plain_maps) = previews.display_maps(&gpu.device, &gpu.queue, &plain_inputs, &[texturecraft_compose::DisplayKind::BaseColor]).unwrap();
+        assert!(maps[0] != plain_maps[0], "the spatial filter must change the checker pixels");
 
         // The same features again: ready at once
         assert_eq!(gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program(&project(16.0))), Ok(()));
@@ -333,6 +457,11 @@ mod tests {
             }
         }
 
+        let started = std::time::Instant::now();
+        let _filters = NeighbourhoodGpu::new(&gpu.device, disk.as_ref().map(|disk| &disk.cache));
+        let filters = started.elapsed();
+        eprintln!("SPATIAL FILTER pipeline creation: {filters:?}");
+        total += filters;
         eprintln!("TOTAL pipeline compiles: {total:?}");
         if let Some(disk) = disk {
             disk.mark_changed();
@@ -354,7 +483,7 @@ mod tests {
         };
 
         // Leave the all-feature prepare pipeline to Naga because llvmpipe exhausts 28 GB
-        let one_package = |features: &PipelineFeatures| ShaderFlags::EACH.contains(&features.packages);
+        let one_package = |features: &PipelineFeatures| ShaderFlags::EACH.contains(&features.packages) || features.packages == ShaderFlags::UV_IMAGES_ONLY;
         for features in variants().into_iter().filter(|features| !features.generators && !one_package(features)) {
             let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -377,7 +506,7 @@ mod tests {
             assert!(error.is_none(), "{features:?} on {}: {error:?}", gpu.adapter_name);
         }
         let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let _neighbourhood = NeighbourhoodGpu::new(&gpu.device);
+        let _neighbourhood = NeighbourhoodGpu::new(&gpu.device, None);
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "neighbourhood on {}: {error:?}", gpu.adapter_name);
     }

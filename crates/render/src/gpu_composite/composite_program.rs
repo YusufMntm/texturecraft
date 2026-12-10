@@ -1,12 +1,13 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use super::INPUT_LAYER;
 use super::{MaterialUnderlay, generator_p2, generator_p3a, gpu_curvature, p3b};
+use std::sync::OnceLock;
 
 use super::{
     ANCHOR_PUBLISH_LAYER, ANCHOR_PUBLISH_MASK, Arc, BEGIN_GROUP, BTreeMap, BakedInputs, BakedMaps, BlendMode, COLOR_SELECTION_OPCODE, Channel, CompositeRegion,
     ContentsOffset, DisplayKind, END_GROUP, Effect, EffectKind, EnvironmentSh, FilterPlan, GeometryMasks, GpuStencil, GroupPlan, IdBake, ImageStore,
-    LOOKUP_WORDS, LateEnvironment, LayerId, LayerKind, LiveBrush, MaterialImages, Mesh, NO_TRI, NOOP_EFFECT_OPCODE, Operation, PaintInputs, PixelStore,
-    ProceduralInputs, Project, Source, StackWork, TILE_GENERATOR_OPCODE, TileImage, TilePatterns, UvGBuffer, Zeroable, bind_generator_sources,
+    LOOKUP_WORDS, LateEnvironment, LayerId, LayerKind, LiveBrush, MaterialImages, Mesh, NOOP_EFFECT_OPCODE, Operation, PaintInputs, PixelStore,
+    ProceduralInputs, Project, Source, StackWork, TILE, TILE_GENERATOR_OPCODE, TileImage, TilePatterns, UvGBuffer, Zeroable, bind_generator_sources,
     bind_input_sources, bind_tile_source, blend_code, blends_per_channel, channel_filter, channel_slot, compile_mask, content_depends_on_channel,
     content_deposit, content_filter, content_paint, display_bit, fill_projection, fill_source_operation, groups, needs_surface, packages, placed,
     register_decal, sparse_channel, stack, udim,
@@ -18,7 +19,11 @@ const MAX_PADDING_SEARCH_RADIUS: u32 = 15;
 
 #[derive(Debug)]
 pub struct CompositeProgram {
+    /// Allocated only after an OOM and retired when the submission's inputs or output change
+    pub(crate) retry_identity: OnceLock<Arc<()>>,
     pub(super) underlay: Option<Arc<MaterialUnderlay>>,
+    pub(super) below_cache: Option<super::below_cache::BelowPlan>,
+    pub(super) cached_suffix: Option<Box<Self>>,
     pub(super) operations: Vec<Operation>,
     pub(super) layer_count: u32,
     pub(super) filters: FilterPlan,
@@ -34,6 +39,7 @@ pub struct CompositeProgram {
     /// A live clone's or smudge's carried values on the device
     pub(super) brush_carried: Option<super::LiveCarried>,
     pub(crate) region: Option<CompositeRegion>,
+    pub(super) separate_regions: Option<[CompositeRegion; 2]>,
     pub(super) coverage: Option<(Arc<UvGBuffer>, u32)>,
     pub(super) surface: Option<(Arc<Mesh>, Arc<UvGBuffer>)>,
     pub(super) needs_surface: bool,
@@ -42,6 +48,10 @@ pub struct CompositeProgram {
     pub(super) display_outputs: u32,
     pub(super) glossiness: bool,
     pub(super) mix_baked_ao: bool,
+    /// The set has an Ambient Occlusion channel, which the Orm map shows times the baked occlusion
+    pub(super) ambient_occlusion: bool,
+    /// The padding texels the display continues across UV seams after the composite
+    pub(super) seam_crossings: Option<super::SeamCrossings>,
     pub(super) mask_preview: bool,
     pub(super) mask_layer: u32,
     /// The first operation of each draw of a layer with a mask, with the draw's placement
@@ -65,14 +75,170 @@ pub struct CompositeProgram {
     pub(super) thumb: [u32; 4],
     /// A flatten capture's f32 output in place of the display maps
     pub(super) capture: Option<super::FlattenCapture>,
-    /// A flatten program's layer draws: each stack layer and the operation its draw starts at
+    /// Operation boundaries for root layers, and for nested layers in flatten programs.
     pub(super) draws: Vec<(LayerId, u32)>,
 }
 
 impl CompositeProgram {
+    /// Whether a full display edit can publish in strips with independent output regions.
+    pub fn supports_material_strips(&self) -> bool {
+        self.region.is_none()
+            && !self.is_neutral()
+            && !self.is_capture()
+            && !self.mask_preview
+            && !self.is_thumbnail()
+            && self.brush_alpha.is_none()
+            && (!self.filters.stages.is_empty() || self.needs_surface)
+            && self.filters.stages.iter().all(|stage| !stage.whole)
+            && !self.micro.captures_anchors()
+
+            // Strips would each start a new seam occlusion output, which a copy reads across them
+            && !self.writes_seam_occlusion()
+    }
+
+    pub(crate) fn output(&self) -> super::CompositeOutput {
+        if self.is_mask_preview() {
+            super::CompositeOutput::Mask
+        } else if self.is_thumbnail() {
+            super::CompositeOutput::Thumbnail
+        } else {
+            super::CompositeOutput::Material
+        }
+    }
+
+    pub(crate) fn surface_grid(&self) -> Option<&Arc<UvGBuffer>> {
+        self.surface.as_ref().map(|(_, grid)| grid)
+    }
+
     /// The part of the set the program composites; None for the whole set
     pub fn region(&self) -> Option<CompositeRegion> {
         self.region
+    }
+
+    /// Cache the linear material at a root-layer boundary. The caller retains the identity
+    /// while that lower stack and its inputs are unchanged.
+    pub fn cache_material_below(&mut self, paint_layer: LayerId, identity: Arc<()>, _shift: u32, dirty: Option<CompositeRegion>) {
+        let Some((_, cut)) = self.draws.iter().copied().find(|&(draw, cut)| draw == paint_layer && cut > 0) else { return };
+        if self.mask_preview || self.is_capture() || self.underlay.is_some() {
+            return;
+        }
+
+        self.retry_identity.take();
+
+        // Upper effects that read anchors or the live stack still need their preparation passes
+        let skip_fields = self.filters.anchor_slots.is_empty() && !self.filters.stages.iter().any(|stage| stage.layer >= cut && stage.anchor.is_some());
+
+        // Lower filters need a halo on cache misses but cannot expand pointwise edits
+        if skip_fields && self.filters.stages.iter().all(|stage| stage.layer < cut) {
+            self.region = dirty.or(self.region);
+        }
+        let channels = self.operations[..cut as usize]
+            .iter()
+            .filter(|op| !groups::is_group(op))
+            .filter_map(|op| 1u32.checked_shl(op.ids[0]))
+            .fold(0, |mask, channel| mask | channel);
+        let words = Channel::ALL
+            .into_iter()
+            .take(Channel::SHADED_COUNT)
+            .filter(|&channel| channels & (1 << channel_slot(channel)) != 0)
+            .map(|channel| channel.components() as u32)
+            .sum();
+        if words > 0 {
+            // Division and normalization near zero amplify page quantization errors
+            // Keep full precision even when a blend edit first introduces these operations
+            let sensitive = [
+                BlendMode::Divide,
+                BlendMode::InverseDivide,
+                BlendMode::ColorBurn,
+                BlendMode::ColorDodge,
+                BlendMode::VividLight,
+                BlendMode::Saturation,
+                BlendMode::Color,
+                BlendMode::Value,
+                BlendMode::NormalMapCombine,
+                BlendMode::NormalMapDetail,
+                BlendMode::NormalMapInverseDetail,
+            ]
+            .map(blend_code);
+            let exact_blend_input = self.operations[cut as usize..self.layer_count as usize]
+                .iter()
+                .any(|op| 1u32.checked_shl(op.ids[0]).is_some_and(|bit| channels & bit != 0) && sensitive.contains(&(op.balance[2] as u32)));
+            self.below_cache = Some(super::below_cache::BelowPlan { identity, cut, skip_fields, exact_blend_input, channels, words });
+        }
+    }
+
+    /// There is a nonempty lower stack to prepare on the device.
+    pub fn has_material_below(&self) -> bool {
+        self.below_cache.is_some()
+    }
+
+    /// Once the whole update is covered by the cache, this program can run with only
+    /// the draw and paint sources at and above the selected root.
+    pub fn set_cached_suffix(&mut self, mut suffix: Self) {
+        let Some(below) = &mut self.below_cache else { return };
+        if suffix.filters.stages.iter().any(|stage| stage.anchor.is_some()) {
+            return;
+        }
+
+        self.retry_identity.take();
+        below.skip_fields = true;
+        suffix.below_cache = Some(super::below_cache::BelowPlan {
+            identity: below.identity.clone(),
+            cut: 0,
+            skip_fields: true,
+            exact_blend_input: below.exact_blend_input,
+            channels: below.channels,
+            words: below.words,
+        });
+        suffix.display_outputs = self.display_outputs;
+
+        // Split regions were planned for the region this suffix replaces
+        if suffix.region != self.region {
+            self.separate_regions = None;
+        }
+        self.region = suffix.region;
+        self.cached_suffix = Some(Box::new(suffix));
+    }
+
+    /// Split a sparse paint update only when both expanded regions save substantial display work.
+    pub fn separate_dirty_tiles(&mut self, tiles: &std::collections::BTreeSet<(u32, u32)>, size: (u32, u32), shift: u32, padding: u32) {
+        const MIN_JOINED_TILE_AREAS: u64 = 2;
+        const FILTERED_SAVING_DIVISOR: u64 = 3;
+        const POINTWISE_SAVING_DIVISOR: u64 = 2;
+        self.retry_identity.take();
+        self.separate_regions = None;
+        let Some(whole) = self.region else { return };
+        if tiles.len() < 2 {
+            return;
+        }
+
+        let extent = crate::renderer::display_dims(size, shift);
+        let area = |region: CompositeRegion| {
+            let (min, max) = region.viewport(shift, extent).bounds();
+            u64::from(max[0].saturating_sub(min[0])) * u64::from(max[1].saturating_sub(min[1]))
+        };
+        let joined = area(whole);
+
+        let tile_area = u64::from(TILE).pow(2);
+        if joined <= MIN_JOINED_TILE_AREAS * tile_area {
+            return;
+        }
+
+        // The filtered two-tile replay amortizes a second dispatch at a smaller area saving
+        let divisor = if self.filters.reach > 0 { FILTERED_SAVING_DIVISOR } else { POINTWISE_SAVING_DIVISOR };
+        let minimum_saving = joined.div_ceil(divisor).max(tile_area);
+        let axis = usize::from(whole.max[1] - whole.min[1] > whole.max[0] - whole.min[0]);
+        let middle = whole.min[axis].midpoint(whole.max[axis]);
+        let left = |&(x, y): &(u32, u32)| [x, y][axis].saturating_mul(TILE) < middle;
+        let bounds = |part| {
+            let region = CompositeRegion::from_tiles(tiles.iter().copied().filter(|tile| left(tile) == part))?;
+            self.filters.expand(Some(region.expanded(padding)), size)
+        };
+        if let (Some(a), Some(b)) = (bounds(true), bounds(false))
+            && joined.saturating_sub(area(a).saturating_add(area(b))) >= minimum_saving
+        {
+            self.separate_regions = Some([a, b]);
+        }
     }
 
     /// Maximum size of a resident linear material underlay for this device.
@@ -90,6 +256,7 @@ impl CompositeProgram {
             return Err("The GPU layer stack reads across the CPU material boundary.");
         }
 
+        self.retry_identity.take();
         for channel in Channel::ALL.into_iter().filter(|&channel| underlay.has_channel(channel)) {
             self.display_outputs |= display_bit(DisplayKind::of_channel(channel));
         }
@@ -125,9 +292,19 @@ impl CompositeProgram {
             super::ChannelKind::Signed => 1,
             super::ChannelKind::Scalar | super::ChannelKind::NormalMap => 2,
         };
+        self.retry_identity.take();
         self.thumb = [if flat { 1 } else { 2 }, super::channel_slot(channel), encoding, 0];
         self.display_outputs = display_bit(DisplayKind::BaseColor);
         Ok(())
+    }
+
+    /// Mark the preview for direct bin encoding before any display quantization.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_histogram_output(&mut self) {
+        self.retry_identity.take();
+
+        // 3 = linear RGB, 4 = signed scalar, 5 = unsigned scalar or mask
+        self.thumb[2] = if self.mask_preview { 5 } else { self.thumb[2] + 3 };
     }
 
     /// Write a brush's pickup source instead of the display maps or the thumbnail: `channels`
@@ -151,6 +328,7 @@ impl CompositeProgram {
             slots |= super::channel_slot(channel) << (8 * k);
             encodings |= encoding << (2 * k);
         }
+        self.retry_identity.take();
         self.thumb[1..4].copy_from_slice(&[slots, encodings, channels.len() as u32]);
         self.display_outputs = display_bit(DisplayKind::Normal);
         Ok(())
@@ -163,6 +341,7 @@ impl CompositeProgram {
 
     /// Write `capture`'s four f32 per texel in place of the display maps (a mask preview: its mask)
     pub fn set_capture(&mut self, capture: super::FlattenCapture) {
+        self.retry_identity.take();
         self.capture = Some(capture);
         self.display_outputs = display_bit(DisplayKind::BaseColor);
     }
@@ -208,12 +387,36 @@ impl CompositeProgram {
 
     /// Let the shader sample the nearest covered UV texel for island padding.
     pub fn set_coverage(&mut self, coverage: Arc<UvGBuffer>, radius: u32) {
+        self.retry_identity.take();
         self.coverage = Some((coverage, if self.mask_preview || self.is_thumbnail() { 0 } else { radius.min(MAX_PADDING_SEARCH_RADIUS) }));
+    }
+
+    /// Continue the display's island padding across UV seams as the CPU display does
+    /// (`compose::pad_tiles`): after the composite, each `crossed` padding texel of the `size` set
+    /// (`PaddingMaps::crossed`, texel and source indices) takes its source's value in every channel
+    /// that pads across seams. Call after `set_surface_inputs`, which says whether the Orm map mixes
+    /// in a baked occlusion.
+    pub fn set_seam_crossings(&mut self, crossed: Arc<Vec<(u32, u32)>>, size: (u32, u32)) {
+        self.retry_identity.take();
+        let mixes_baked_ao = self.mix_baked_ao && self.baked.as_ref().is_some_and(|baked| baked.maps[0].is_some());
+        let crossings = super::SeamCrossings::new(crossed, size, (self.glossiness, mixes_baked_ao, self.ambient_occlusion));
+
+        // The padding texel's bake and each source's occlusion, kept apart for the copy
+        if crossings.occlusion {
+            self.display_outputs |= super::SEAM_OCCLUSION_OUTPUT;
+        }
+        self.seam_crossings = Some(crossings);
+    }
+
+    /// Whether the composite also writes the seam copy's occlusion inputs ([`Self::set_seam_crossings`])
+    pub(crate) fn writes_seam_occlusion(&self) -> bool {
+        self.display_outputs & super::SEAM_OCCLUSION_OUTPUT != 0
     }
 
     /// Resolve named images used by authored fills, decals and Tile Generators, and the
     /// environment's diffuse light (an imported environment is an image).
     pub fn set_tile_images(&mut self, images: &ImageStore) {
+        self.retry_identity.take();
         let grid = self.udim_layout.as_ref().map(|layout| layout.grid);
         self.tile_patterns.set_images(images);
         self.material_images.set_images(images, grid);
@@ -255,12 +458,14 @@ impl CompositeProgram {
     #[cfg(test)]
     pub(super) fn set_environment(&mut self, environment: &EnvironmentSh) {
         if let Some(late) = &mut self.environment {
+            self.retry_identity.take();
             late.set(environment);
         }
     }
 
     /// Mesh-space projections and generators share the viewport's surface and bake inputs.
     pub fn set_surface_inputs(&mut self, mesh: &Arc<Mesh>, gbuf: &Arc<UvGBuffer>, baked: Option<&BakedMaps>) -> Result<(), &'static str> {
+        self.retry_identity.take();
         let bounds = mesh.bounds();
         self.material_images.set_surface(mesh, bounds);
         if self.needs_surface || !self.geometry.parts.is_empty() {
@@ -278,7 +483,7 @@ impl CompositeProgram {
         self.micro.set_surface_inputs(mesh, gbuf, baked)?;
 
         // Texels no triangle covers keep the channels' defaults, as the CPU leaves them
-        let partly_covered = gbuf.tri.contains(&NO_TRI);
+        let partly_covered = super::uv_coverage::partly_covered(gbuf);
         if self.mask_preview
             || self.is_thumbnail()
             || ((partly_covered || !self.filters.stages.is_empty() || !self.geometry.parts.is_empty()) && self.coverage.is_none())
@@ -404,7 +609,7 @@ impl CompositeProgram {
         while let Some((work, around)) = layers.pop() {
             let (id, depth, inherited_geometry) = match work {
                 StackWork::Layer(id, depth, geometry) => {
-                    if flatten.is_some() {
+                    if flatten.is_some() || depth == 0 {
                         draws.push((id, operations.len() as u32));
                     }
                     (id, depth, geometry)
@@ -764,7 +969,10 @@ impl CompositeProgram {
         generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts, remaining, brush_alpha.is_some())?;
 
         Ok(Self {
+            retry_identity: OnceLock::new(),
             underlay: None,
+            below_cache: None,
+            cached_suffix: None,
             operations,
             layer_count,
             filters,
@@ -779,6 +987,7 @@ impl CompositeProgram {
             brush_stencil,
             brush_carried,
             region,
+            separate_regions: None,
             coverage: None,
             surface: None,
             needs_surface,
@@ -787,6 +996,8 @@ impl CompositeProgram {
             display_outputs,
             glossiness: set.has_channel(Channel::Glossiness),
             mix_baked_ao: set.ao_mixing == texturecraft_core::AoMixing::Multiply,
+            ambient_occlusion: set.has_channel(Channel::AmbientOcclusion),
+            seam_crossings: None,
             mask_preview: false,
             mask_layer: 0,
             mask_layers,
@@ -864,7 +1075,10 @@ impl CompositeProgram {
         generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts, &mut remaining, brush_alpha.is_some())?;
 
         Ok(Self {
+            retry_identity: OnceLock::new(),
             underlay: None,
+            below_cache: None,
+            cached_suffix: None,
             operations,
             layer_count: 1,
             filters,
@@ -879,15 +1093,19 @@ impl CompositeProgram {
             brush_stencil,
             brush_carried,
             region,
+            separate_regions: None,
             coverage: None,
             surface: None,
             needs_surface,
             baked: None,
             id_bake: None,
+
             // Reuse the first four-byte display slot for linear grayscale
             display_outputs: display_bit(DisplayKind::BaseColor),
             glossiness: false,
             mix_baked_ao: false,
+            ambient_occlusion: false,
+            seam_crossings: None,
             mask_preview: true,
             mask_layer: 0,
             mask_layers: Vec::new(),

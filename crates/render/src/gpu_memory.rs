@@ -1,27 +1,34 @@
 //! How much GPU memory TextureCraft's cached GPU inputs may hold, and how a lack of it is told apart.
 //!
-//! The operating system's budget applies where wgpu reads it (Vulkan with `VK_EXT_memory_budget`,
-//! D3D12): wgpu refuses an allocation past [`OS_BUDGET_PERCENT`] of it with an out-of-memory error,
-//! after which the compositor frees its caches and tries once more. Reading that budget's size
-//! directly needs `unsafe` access to the backend, which the workspace forbids. In Auto the cached
-//! inputs therefore grow until the GPU refuses an allocation (that threshold on Vulkan and D3D12,
-//! a real out-of-memory error elsewhere); a megabyte setting additionally evicts the least
-//! recently used texture sets' inputs past [`GpuMemoryBudget::bytes`].
+//! Every platform relies on the graphics driver to accept or reject allocations. In Auto the
+//! cached inputs grow until an allocation fails, then the compositor frees its caches and tries
+//! once more. A megabyte setting additionally evicts the least recently used texture sets'
+//! inputs past [`GpuMemoryBudget::bytes`].
 
 mod gpu_memory_budget;
+mod staging_budget;
+pub(crate) use staging_budget::StagingBudget;
+pub(crate) mod upload_budget;
 
 pub use gpu_memory_budget::GpuMemoryBudget;
-
-/// Percent of the operating system's GPU memory budget at which wgpu starts refusing new
-/// allocations, leaving the rest to the system and other apps
-pub const OS_BUDGET_PERCENT: u8 = 90;
 
 /// How an error caused by a lack of GPU memory starts
 const OUT_OF_MEMORY: &str = "Not enough GPU memory";
 
-/// The thresholds an instance gives wgpu, so allocations past the system's budget fail cleanly
+/// The memory budget thresholds for desktop and headless devices: none, so wgpu refuses no
+/// allocation the driver would accept.
 pub fn instance_thresholds() -> wgpu::MemoryBudgetThresholds {
-    wgpu::MemoryBudgetThresholds { for_resource_creation: Some(OS_BUDGET_PERCENT), for_device_loss: None }
+    // An over-budget Vulkan heap can still serve small uniforms (wgpu issue #9745)
+    // One instance shares these thresholds across all backends
+    wgpu::MemoryBudgetThresholds { for_resource_creation: None, for_device_loss: None }
+}
+
+/// Discrete Vulkan adapters can have a small host-visible heap even with plenty of free VRAM.
+pub fn configure_device_memory(adapter: &wgpu::Adapter, descriptor: &mut wgpu::DeviceDescriptor<'_>) {
+    let info = adapter.get_info();
+    if info.backend == wgpu::Backend::Vulkan && info.device_type == wgpu::DeviceType::DiscreteGpu {
+        descriptor.memory_hints = wgpu::MemoryHints::MemoryUsage;
+    }
 }
 
 /// The error for a lack of GPU memory while doing `what`

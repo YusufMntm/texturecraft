@@ -1,9 +1,10 @@
+use crate::buffer_init::BufferInit as _;
+use crate::cached_pipelines::CachedPipelines as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use bytemuck::Zeroable;
 use texturecraft_core::LayerId;
-use wgpu::util::DeviceExt;
 
 use super::super::CompositeProgram;
 use super::capture_layout::CaptureLayout;
@@ -93,7 +94,7 @@ impl MicroGpu {
         });
         let module = device.create_shader_module(wgpu::include_wgsl!("../shaders/generator_p2_micro.wgsl"));
         let pipeline = |name| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: Some(name),
                 layout: Some(&pipeline_layout),
                 module: &module,
@@ -119,8 +120,8 @@ impl MicroGpu {
         self.cache.retain(|&set, _| set < count);
     }
 
-    pub(crate) fn release(&mut self, set: usize) {
-        self.cache.remove(&set);
+    pub(crate) fn release(&mut self, set: usize) -> bool {
+        self.cache.remove(&set).is_some()
     }
 
     /// Bytes of texture set `set`'s cached maps
@@ -341,7 +342,7 @@ impl MicroGpu {
         for (((index, _), set), extent) in maps.bakes.iter().zip(sets).zip(&extents) {
             let header_row = row + extent.height;
             directory[*index] = header_row;
-            let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let params = device.buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tc_micro_levels_params"),
                 contents: bytemuck::bytes_of(&[row, header_row, 0, 0]),
                 usage: wgpu::BufferUsages::UNIFORM,
@@ -380,7 +381,7 @@ impl MicroGpu {
         fields: &dyn FieldBuffers,
         (maps_out, bake, maps_in, bake_out, capture): (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView),
     ) -> wgpu::BindGroup {
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_micro_params"),
             contents: bytemuck::bytes_of(params),
             usage: wgpu::BufferUsages::UNIFORM,
@@ -442,14 +443,17 @@ fn levels_pipelines(device: &wgpu::Device, vec4s: u32) -> (wgpu::BindGroupLayout
     let source = format!("const LAYOUT_VEC4S: u32 = {vec4s}u;\n{}", include_str!("../shaders/generator_p2_levels.wgsl"));
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_micro_levels"), source: wgpu::ShaderSource::Wgsl(source.into()) });
     let pipeline = |name| {
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(name),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some(name),
-            compilation_options: Default::default(),
-            cache: None,
-        })
+        device.cached_compute_variant(
+            wgpu::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+            vec4s,
+        )
     };
     let (copy, header) = (pipeline("copy_levels"), pipeline("write_header"));
     (layout, copy, header)

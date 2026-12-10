@@ -28,6 +28,13 @@ impl TextureCraftApp {
             return false;
         }
 
+        if let Some(queued) = self.paint_release.defer_save(path, adopt, for_prompt, remember) {
+            if !queued {
+                self.toast(tr("A project save is already running"), true);
+            }
+            return queued;
+        }
+
         if let Err(error) = self.session.end_stroke() {
             self.toast(error.to_string(), true);
             return false;
@@ -39,6 +46,28 @@ impl TextureCraftApp {
         let output = crate::spawn_worker("texturecraft-save", move || task.run(Some(&worker_progress)));
         self.save_job = Some(SaveJob { progress, output, project_id: self.session.project_id, for_prompt, remember, quit_requested_by: None });
         true
+    }
+
+    /// Wait for the save running in the background and apply its result as `poll_save` does, but
+    /// without any close or prompt handling: for a restart that must not drop the file the user
+    /// asked for (a Save As still writing). The message of a failed save is returned for the
+    /// restart notice
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn finish_save_before_restart(&mut self) -> Option<String> {
+        let job = self.save_job.take()?;
+        let failure = match job.output.recv() {
+            Ok(Ok(output)) => {
+                output.apply(&mut self.session);
+                if job.remember {
+                    crate::windows::remember(self, &output.path);
+                }
+                return None;
+            }
+            Ok(Err(error)) => trf("Could not save project: {error}", &[("error", &error)]),
+            Err(_) => tr("The project save worker stopped").to_owned(),
+        };
+        self.session.log.warn("Project", failure.clone());
+        Some(failure)
     }
 
     pub(crate) fn hold_close_for_save(&mut self) -> bool {
@@ -64,7 +93,7 @@ impl TextureCraftApp {
         }
 
         self.quit_after_stroke = None;
-        if project_id == self.session.project_id && !crate::windows::ask_to_save(self, Unsaved::Quit) {
+        if project_id == self.session.project_id && !crate::windows::close_requested(self) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -195,6 +224,21 @@ mod tests {
 
     fn prompt_is_usable(h: &Harness<'_, TextureCraftApp>) -> bool {
         ["Save", "Don't save", "Cancel"].iter().all(|label| !h.get_by_label(label).accesskit_node().is_disabled())
+    }
+
+    #[test]
+    fn closing_after_a_released_stroke_waits_for_a_running_save() {
+        let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut h = harness();
+        let file = temp_file("close-after-release");
+        let (task, sender) = start_held_save(&mut h, &file, true);
+        let app = h.state_mut();
+        app.session.modified = false;
+        app.quit_after_stroke = Some(app.session.project_id);
+
+        assert!(!sends_close(&mut h));
+        assert!(finish(&mut h, task, &sender));
+        assert!(file.exists());
     }
 
     #[test]
