@@ -1,3 +1,5 @@
+use crate::buffer_init::BufferInit as _;
+use crate::cached_pipelines::CachedPipelines as _;
 use std::sync::Arc;
 
 use wgpu::util::DeviceExt;
@@ -46,7 +48,7 @@ impl AuxViewGpu {
             label: Some("tc_aux_view"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/aux_view.wgsl").into()),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.cached_render_pipeline(wgpu::RenderPipelineDescriptor {
             label: Some("tc_aux_view"),
             layout: Some(&layout),
             vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
@@ -116,7 +118,7 @@ impl AuxViewGpu {
             bytemuck::cast_slice(scales),
         );
         let params = [mode, components, block, columns, extent.0, extent.1, working.0, working.1, size.0, size.1, scales.len() as u32, 0];
-        let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniforms = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_aux_view_params"),
             contents: bytemuck::cast_slice(&params),
             usage: wgpu::BufferUsages::UNIFORM,

@@ -6,7 +6,7 @@ Everything TextureCraft does is an engine command with a stable id (`layer.add.f
 | Surface | Start it with | Use it for |
 |---|---|---|
 | Control channel | `texturecraft --control <port>` | Drive the running desktop app: commands, inspect, menus, screenshots |
-| MCP server | `texturecraft-cli mcp` | AI agents (Claude Code, Claude Desktop, any MCP client), in the open window through the ArtCraft Launcher's switch, or headless |
+| MCP server | `texturecraft-cli mcp` | AI agents (Claude Code, Claude Desktop, any MCP client): plain `mcp` in the open window while agents may use TextureCraft, or `--headless` with both roots ([setup](#setting-up-an-mcp-client)) |
 | JSON-lines server | `texturecraft-cli serve [--port <port>]` | Scripts that keep one headless session open |
 | CLI subcommands | `texturecraft-cli info/run/batch/bake/export/render/new` | One-shot jobs in shells and pipelines |
 
@@ -29,7 +29,7 @@ layer clipboard, and `effect.paste {layer?, target?}` adds it to another layer's
 is the active one), and `{layer, range: true}` / `{layer, toggle: true}` do what Shift+click and
 Ctrl+click do in the Layers panel. `layer.select {layer, target}` takes `content`, `mask`, or
 the ID of an effect on the layer or on the mask it draws with. `layer.select {all: true}`
-(Ctrl+A with the pointer over the Layers panel) selects every shown row of the active texture
+selects every shown row of the active texture
 set, including folder rows and layers in open folders. `{layer, toggle: true}` on the only selected
 layer leaves nothing selected. `layer.visible {layers, layer}` gives every listed layer the
 opposite of `layer`'s visibility (the Layers panel's eye uses `{layer}` and acts on that layer
@@ -174,6 +174,12 @@ linear. The same digits are two different colours: `"#c8102e"` is `[0.578, 0.005
 a design tool or a brand guide as hex. A single number is a linear grey.
 For a colour selection, `effect.set` accepts only linear `[r, g, b]` arrays in its `colors` list.
 
+`viewport.quickMask.toggleEdit` enables the quick mask if necessary and toggles editing.
+`viewport.quickMask.clear` stops editing, discards temporary coverage and disables the mask.
+`tool.clone.relative` keeps a source offset across strokes. `tool.clone.absolute` starts each
+stroke at the selected source. See the [platform shortcuts](keyboard-shortcuts.md).
+
+
 `tool.cloneSource {uv: [u, v]}` (or `{x, y}` for a point on the mesh, or `{clear: true}`) sets the
 Clone tool's source. The source belongs to the active texture set: selecting another texture set
 (`textureSet.select`, or `layer.select` of a layer in another set) clears it. `tool.brush
@@ -270,8 +276,8 @@ width and preserve the texture set's aspect ratio.
 `textureSet.settings {ts: 0, normalMixing: "replace", aoMixing: "none",
 heightToNormal: "sharp", uvPadding: "3d"}` changes those four settings in one
 undo step. `textureSet.inspect {ts: 0}` reports the size, settings and channels.
-Across-seam padding is the default for new sets. Older sets without a padding
-mode keep island-edge padding.
+Island-edge padding is the default for new sets and for older sets without a
+padding mode; sets saved with across-seam padding keep it.
 
 `textureSet.channels {ts: 0, add: ["user0"]}` adds a stored, exportable channel.
 Use `remove` to remove channels and `allSets: true` to apply the same edits to
@@ -469,8 +475,10 @@ system has memory to spare and drop the least recently used across all caches wh
 or they pass `save_ram_percent` of the system's memory. Auto uses a shared 256 MiB allowance
 when native memory readings are unavailable. A number sets an explicit cap in MiB),
 `rotation_speed` (default 2), `zoom_speed` and `wheel_speed` (default 1,
-each from 0.1 to 10) with `zoom_inverse` and `wheel_inverse`, `gpu_raytracing` (false keeps bake
-rays on the CPU), `show_world_axes` (the 3D view's X, Y and Z corner, default true) and `libraries`
+each from 0.1 to 10) with `zoom_inverse` and `wheel_inverse`, `zoom_axis` (`"vertical"` by default
+or `"horizontal"`, for the 3D view's zoom drag and the Zoom navigation button in both views),
+`gpu_raytracing` (false keeps bake rays on the CPU), `show_world_axes` (the 3D view's X, Y and Z
+corner, default true) and `libraries`
 (the folders the shelf scans for saved smart materials and masks). `live_preview_baking` enables
 the automatic Bake mode map preview when the panel's Map Preview switch is also on.
 `show_keyboard_helper`, `only_selected_material_when_painting` and `save_preprocessed_scene_files`
@@ -486,25 +494,30 @@ A `prefs` object without `language` sets the system language (`""`), the default
 
 `texturecraft-cli mcp` speaks MCP on stdin/stdout (stdout carries only protocol messages).
 
-- **Open window** (plain `mcp` with the suite's `AI-MCP` flag): while ArtCraft Launcher ›
-  Settings › AI agents › *Let AI agents use Craft apps* names TextureCraft, each tool call goes to
-  the open window, which `mcp` finds by itself before every call: no port or token in the MCP
-  client's configuration. See [Agents in the open window](#agents-in-the-open-window). While the
-  switch doesn't let agents in, the session works without a window (headless, below). While agents
-  may use TextureCraft but it is closed, Edit › Settings › AI Agents › *When TextureCraft is closed*
-  decides (`--when-closed launch|headless|error` overrides it): open TextureCraft and wait for it,
-  work without a window in the agent folders, or answer with an error asking to open it. A session
-  that went without a window stays so until the MCP client restarts it, so the project doesn't move
-  under the agent.
-- **Headless** (`--headless`, or no `AI-MCP` flag): an in-process session that starts on the material ball (1024).
+- **Open window** (plain `mcp`): while agents may use TextureCraft (Edit › Settings › AI Agents ›
+  *Let AI agents use this window*; with the suite's `AI-MCP` flag, ArtCraft Launcher › Settings ›
+  AI agents › *Let AI agents use Craft apps* naming TextureCraft instead), each tool call goes to the
+  open window, which `mcp` finds by itself before every call: no port or token in the MCP client's
+  configuration. See [Agents in the open window](#agents-in-the-open-window). While agents are off,
+  the session works without a window (headless, below). While agents may use TextureCraft but it is
+  closed, `--when-closed launch|headless|error` decides (with the `AI-MCP` flag also Edit › Settings ›
+  AI Agents › *When TextureCraft is closed*, which `--when-closed` overrides): open TextureCraft and wait for
+  it, work without a window in the agent folders (a `--read-root` or `--write-root` given to `mcp`
+  replaces the agent folder for its direction), or answer with an error asking to open it. A
+  session that went without a window (TextureCraft closed, or agents off) stays so until the MCP
+  client restarts it, so the project doesn't move under the agent: restart the client after opening
+  TextureCraft or turning agents on.
+- **Headless** (`--headless`, or agents off): an in-process session that starts on the material ball (1024).
   Files are reachable only below the roots given at launch, as forward-slash paths relative to
   them: `--read-root <dir>` for `project_open` / `mesh_import` / `mesh_reimport` / `bake_mesh_add`,
   `--write-root <dir>` for `project_save` / `material_save` / `textures_export` / `mesh_export`
   (`--automation-read-root` / `--automation-write-root`, as in the other crafting apps, are the
-  same flags). Headless mcp refuses to start unless both roots are set; file access is only
-  below them. `..`, absolute
+  same flags). `--headless`, and plain `mcp` started while TextureCraft's own consent is off (or
+  Allow Agent Control is off) without the `AI-MCP` flag, refuse to start unless both roots are set.
+  With the flag plain `mcp` starts without them; while the launcher's switch keeps agents out it
+  then has file access only below roots given to it, none without them. `..`, absolute
   paths, drive letters, device names and symlink or junction escapes are refused.
-- **Bridge** (deprecated, goes away in the next release; it says so on stderr): `--bridge <port>`
+- **Bridge** (still works for now, but deprecated and going away in the next release; it says so on stderr): `--bridge <port>`
   forwards to a running `texturecraft --control <port>` (token from `--token`,
   `TEXTURECRAFT_CONTROL_TOKEN` or the app's token file). The path tools are unavailable there;
   `project_save` without a path invokes File › Save. It takes neither `--headless` nor
@@ -516,7 +529,7 @@ the files a project names) and any command given a `path` or `dir`, at the top l
 a `files` entry (`resource.import`, `material.save`, `material.load`, `textureSet.meshMap.import`, …), in both modes: use the workspace tools below. `resource.text`
 takes a font family, not a path: it reads only the system's font folders.
 
-`file.close` leaves no project open: `session.inspect` then reports `projectOpen: false`, `command.list` marks every command but the project-independent ones as not enabled: the ones that open or create a project (`file.open`, `file.new`, `project.new`, `project.sample`), `project.inspect`, `viewport.frame`, `project.templates`, the `export.preset*` commands (`export.presets`, `export.preset.get`, `export.preset.save`, `export.preset.remove`) and the library and preset listings (`brush.preset.list`, `alpha.list`, `filter.list`, `material.list`, `mask.smart.list`, `text.fonts`), each still subject to its own enabled check. The rest are refused with "no project is open" until a project is opened or created. A `texturecraft --control` run starts with the sample project (an empty material ball with `--empty`); the app without `--control` starts with no project.
+`file.close` leaves no project open: `session.inspect` then reports `projectOpen: false`, `command.list` marks every command but the project-independent ones as not enabled: the ones that open or create a project (`file.open`, `file.new`, `project.new`, `project.sample`), `project.inspect`, `project.autosaves`, `project.autosave.discard`, `viewport.frame`, `project.templates`, the `export.preset*` commands (`export.presets`, `export.preset.get`, `export.preset.save`, `export.preset.remove`) and the library and preset listings (`brush.preset.list`, `alpha.list`, `filter.list`, `material.list`, `mask.smart.list`, `text.fonts`), each still subject to its own enabled check. The rest are refused with "no project is open" until a project is opened or created. A `texturecraft --control` run starts with the sample project (an empty material ball with `--empty`); the app without `--control` starts with no project.
 
 The desktop control channel accepts `rebuildUvs: true` on `file.new` to generate a new UV layout.
 The default keeps a complete authored layout and unwraps meshes that need UVs, including on reopen.
@@ -561,20 +574,28 @@ mask.add.black` → `command_run effect.add.generator {"generator": "edgeWear"}`
 
 ### Agents in the open window
 
-With the suite's `AI-MCP` flag, the ArtCraft Launcher's *Settings › AI agents* switch decides
-whether agents may use the open window; TextureCraft has no agents switch of its own. While it
-names TextureCraft, the window serves its control channel on loopback (`127.0.0.1`, Edit › Settings
+Without the suite's `AI-MCP` flag, TextureCraft's own consent decides whether agents may use the
+open window: Edit › Settings › AI Agents › *Let AI agents use this window* (`connectAgents` in the
+settings folder's `agents.json`, off by default) lets them in, and *Allow Agent Control* off refuses
+them either way. A file without `connectAgents`, also one an earlier version saved with a Control
+Port, reads as off; only a saved `true` lets agents in. The page then shows where the link
+stands. Only the person changes this: the Settings window's OK saves it, agent requests can't reach
+the settings folder's files, refuse `ui.set` of preferences and have no clicks or keys to press OK. With the flag, the ArtCraft Launcher's *Settings › AI agents*
+switch decides instead (the page then also sets the agent folders and what happens while
+TextureCraft is closed). While agents are allowed, the window serves its control channel on loopback (`127.0.0.1`, Edit › Settings
 › AI Agents › *Control Port*, 0 picks a free port) and publishes where in its settings folder
 (`agent-connection.json`, beside `ui.json`: the port, its process id and the token file
 `agent-control.token`, owner-only). Plain `texturecraft-cli mcp` reads that file before every tool call,
 checks that the process is still running, and signs in with the challenge handshake: the window
-first proves it holds the token, and the token itself never crosses the wire. When the switch turns
+first proves it holds the token, and the token itself never crosses the wire. When agents are turned
 off, the server stops and the file goes, without a restart; a file a crashed run left behind is
 removed at the next start. A Nightly profile and a run with `TEXTURECRAFT_NO_PREFS` take no agents;
-with `--control` the launch options manage the control channel for the whole run.
+with `--control` the launch options manage the control channel for the whole run. The consent and
+*Allow Agent Control* govern this agent link only: `texturecraft --control <port>` starts its own
+control server whatever they say, which the deprecated `mcp --bridge <port>` can use.
 
 Agents open and save files only in the agent folders of Edit › Settings › AI Agents (*Folder agents
-can open from*, *Folder agents can save to*), or `Documents/ArtCraft/Agents/TextureCraft` for an
+can open from*, *Folder agents can save to*, set there with the `AI-MCP` flag), or `Documents/ArtCraft/Agents/TextureCraft` for an
 empty one; `agent_folders` names them. In the window:
 
 - The path tools (`project_open`, `project_save`, `mesh_import`, `mesh_reimport`, `mesh_export`,
@@ -590,41 +611,54 @@ empty one; `agent_folders` names them. In the window:
   `file.close`, `project.new`, `project.sample`): it saves first, or asks the person.
 - Screenshots are downscaled to 2048 px a side, so a reply stays within the agent server's 8 MiB.
 
-The MCP client entry is the launcher's job: it adds one `ArtCraft` entry to Claude Desktop, Claude
-Code, Cursor and LM Studio for every Craft app. TextureCraft writes no client configuration.
+TextureCraft writes no MCP client configuration: register `texturecraft-cli mcp` as below. The
+ArtCraft Launcher, where it is used, adds one `ArtCraft` entry for every Craft app instead.
 
-### Claude Code
+### Setting up an MCP client
 
-Without the launcher, register a headless server with the folders it may read and write:
+An MCP client starts `texturecraft-cli mcp` itself and speaks MCP with it on stdin/stdout; you
+register the command. Install the CLI from the root of a checkout with
+`cargo install --path apps/texturecraft-cli --locked` (it lands in Cargo's `bin` folder), or build
+it with `cargo build --release -p texturecraft-cli` and use `target/release/texturecraft-cli`
+(`.exe` on Windows) from there. Register it by its absolute path, so the client finds it whatever
+folder it starts in.
+
+**Without a window** (headless): `--headless` and both roots, absolute paths of folders that exist.
+`mcp` refuses to start without both roots and reaches no file outside them.
 
 ```sh
-claude mcp add texturecraft -- texturecraft-cli mcp --headless --read-root . --write-root .
+claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp --headless --read-root /work/project --write-root /work/project
 ```
 
-or a project `.mcp.json`:
+**In the open window**: turn agents on in TextureCraft (Edit › Settings › AI Agents › *Let AI
+agents use this window*; with the suite's `AI-MCP` flag the ArtCraft Launcher's switch instead, see
+[Agents in the open window](#agents-in-the-open-window)), then register plain `texturecraft-cli mcp`,
+no `--headless` and no roots. Tool calls go to the open window, found through
+`agent-connection.json`; the agent folders hold its files. A session that went without a window
+(TextureCraft closed, or agents off) stays so until the MCP client restarts it, so restart the client
+after opening TextureCraft or turning agents on. While agents are off when it starts, plain `mcp`
+works without a window and needs both roots; with the `AI-MCP` flag it starts without them (see
+[MCP server](#mcp-server)).
 
-```json
-{
-  "mcpServers": {
-    "texturecraft": { "command": "texturecraft-cli", "args": ["mcp", "--headless", "--read-root", ".", "--write-root", "."] }
-  }
-}
+```sh
+claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp
 ```
 
-### Claude Desktop
-
-In `claude_desktop_config.json` (Settings › Developer › Edit Config), with absolute paths:
+The same as a JSON entry (a project `.mcp.json`, or the client's own configuration file), here on
+Windows, headless:
 
 ```json
 {
   "mcpServers": {
     "texturecraft": {
-      "command": "C:\\Program Files\\TextureCraft\\texturecraft-cli.exe",
+      "command": "C:\\Users\\me\\.cargo\\bin\\texturecraft-cli.exe",
       "args": ["mcp", "--headless", "--read-root", "C:\\Users\\me\\Texturing", "--write-root", "C:\\Users\\me\\Texturing"]
     }
   }
 }
 ```
+
+For the open window, `args` is `["mcp"]`.
 
 ## Headless JSON-lines server
 
@@ -798,7 +832,7 @@ a copy).
 Saved cameras (`Project.cameras`, stored in the `.tcraft` file) are the camera bookmarks.
 `camera.add {name?}` saves the current view, `camera.list` lists them (`current` is the one the view
 is at), `camera.select {index? | name?}` restores one, `camera.rename {index? | name?, to}` and
-`camera.remove {index? | name?}` edit them. `camera.bookmark1` … `camera.bookmark9` (Ctrl+1 … Ctrl+9)
+`camera.remove {index? | name?}` edit them. `camera.bookmark1` … `camera.bookmark9`
 go to the first nine. Commands jump straight to the view; the desktop UI glides there over about a third
 of a second.
 
@@ -808,9 +842,48 @@ of a second.
 (`"all"`, the default, F) or of the active texture set's geometry only (`"selection"`), keeping the
 current angles. The orbit pivot (`camera.get` `target`) is the framed center, so `camera.orbit` and the
 Alt+drag orbit turn around the object being painted even with a floor plane or other helper geometry in
-the mesh. `viewport.frameSelection` (Shift+F) is the same as `target: "selection"`; a set with no triangles
+the mesh. `viewport.frameSelection` is the same as `target: "selection"`; a set with no triangles
 frames the whole mesh. Both return the camera like `camera.get`.
 In the app, `viewport.frame` also resets the 2D view (pan, zoom and rotation), as F does, on the next 2D draw. This happens only when the layout is not `Only3D` and the mode is not `Rendering`; otherwise the previous pan, zoom and rotation stay. In a UV tile set the reset frames tile 1001, or the lowest tile when tile 1001 is absent. The engine alone has no 2D view state.
+
+## Autosave copies
+
+`project.autosaves {dir?}` lists the autosave copies, newest first: `path`, `name`, `modified`
+(RFC 3339, UTC), `savedProject` (the project file the copy was made from; null for a project never
+saved or whose path is unknown), `newer` (false once that file has been saved after the copy) and
+`session` (the app run that wrote it, or null).
+Listing returns an error if a copy’s path cannot be represented in JSON.
+The desktop app lists its own `autosave` folder; elsewhere give `dir`. Automation clients are refused
+`dir`, as every host folder; they are refused `project.autosaves` altogether, as without `dir` it reads
+the window's own folder. Both commands work with no project open. Beside each copy the app keeps a
+record named like it, with `.origin.json` in place of `.tcraft`, holding the saved project's path and
+the run.
+
+`project.autosave.discard {path, dir?}` deletes a copy and its record; it refuses anything that is
+not a project file directly inside that folder. If another writer holds the name, retry after it
+releases its claim. The recovery dialog also passes an internal `ifVersion` value so confirmation
+only deletes the archive it offered. Automation clients are refused the command, as it takes a host path.
+
+While it runs, the desktop app holds a lock on `<run>.running` in the autosave folder and deletes it
+on a normal quit. If setup fails, the app tries to remove the incomplete marker and retries before
+the next autosave. At startup, copies that are `newer` and were written by a run that left its marker
+are offered in **Recover Unsaved Work**: Recover (`file.open`, as an unsaved project), Show in folder
+and Discard. Copies left unanswered are offered again at the next start. Runs started with
+`--control` skip session markers and the startup dialog.
+
+Copies saved after a graphics driver reset also get an origin record. If the launcher reopens
+one of these copies, the recovery dialog only offers the remaining copies. If the record fails,
+the app still tries to save and reopen the project and warns that recovery may be unavailable.
+
+An autosave never writes over a copy of another run whose marker is still there: a saved project's
+copy then takes another name, until the app that found the interrupted run quits. While an app
+writes a saved project's copy it holds a lock on the copy's `.claim` file (named like the record), so
+a second app with the same project open takes another name too. A run reuses its chosen name
+for subsequent autosaves of that project, including when its preferred names were occupied.
+
+For copies from before origin records, the app reuses a saved project's original autosave name
+only if the record is absent and the project file is strictly newer than the copy. A tie, a
+missing project, a damaged record or an unrecognized name leaves the copy untouched.
 
 ## Camera views and projection
 
@@ -892,8 +965,8 @@ with `material.apply` instead. The command rejects linked MaterialCraft fills. T
 - `effect.add.colorSelection {layer?, color?, tolerance?}` and `mask.add.heightCombination {layer?}` add a
   colour selection or a compare mask (this layer's height against the layers below) to a layer's mask,
   making the mask first when it has none; both return `{effect}`.
-- `mask.copy {layer?}` (Ctrl+Alt+C) copies the mask a layer draws with, painted pixels included, and
-  `mask.paste {layer?}` (Ctrl+Alt+V) replaces the layer's own mask with it in one undo step (an instance
+- `mask.copy {layer?}` copies the mask a layer draws with, painted pixels included, and
+  `mask.paste {layer?}` replaces the layer's own mask with it in one undo step (an instance
   gets a mask of its own), in any texture set; the pixels are resampled to that set's size.
 - `effect.filter.restoreDefaults {effect?}` puts a filter's parameters back to its defaults (name,
   channels and blending stay) and returns `{changed}`.

@@ -178,12 +178,15 @@ pub fn handle_agent(app: &mut TextureCraftApp, ctx: &egui::Context, method: &str
             if let Err(e) = texturecraft_automation::workspace::authorize_command(id, params.get("params").unwrap_or(&Value::Null)) {
                 return err(e);
             }
+
             if WRITES_LIBRARY.contains(&id) {
                 return library_refusal(id);
             }
+
             if REPLACES_PROJECT.contains(&id) && app.session.modified {
                 return err(UNSAVED);
             }
+
             handle(app, ctx, method, params)
         }
         "ui.menu.invoke" if WRITES_LIBRARY.contains(&id) => library_refusal(id),
@@ -212,9 +215,11 @@ fn agent_files(app: &mut TextureCraftApp, method: &str, params: &Value, scope: &
     if replaces && app.session.modified {
         return Err(UNSAVED.into());
     }
+
     if app.save_job.is_some() && method == "project.save" {
         return Err("A manual project save is already running".into());
     }
+
     let workspace = &scope.workspace;
     let mut params = params.clone();
     // The project's own file, when it is in the write folder.
@@ -306,6 +311,7 @@ fn refresh_draft_preferences(draft: &mut Prefs, previous: &Prefs, current: &Pref
         rotation_speed,
         zoom_speed,
         zoom_inverse,
+        zoom_axis,
         wheel_speed,
         wheel_inverse,
         gpu_raytracing,
@@ -441,7 +447,7 @@ pub fn handle(app: &mut TextureCraftApp, ctx: &egui::Context, method: &str, para
                 .iter()
                 .filter(|item| item.label != "-")
                 .map(|item| json!({
-                    "menu": item.menu, "submenu": item.sub, "label": item.label, "id": item.id, "shortcut": crate::keymap::shortcut_of(&app.ui.keymap, item.id),
+                    "menu": item.menu, "submenu": item.sub, "label": item.label, "id": item.id, "shortcut": crate::keymap::shortcut_of_for(&app.ui.keymap, item.id, craft_keymap::egui::platform(ctx)),
                     "implemented": crate::menus::implemented(item.id), "enabled": crate::menus::enabled(app, item.id),
                     "checked": crate::menus::checked(app, item.id),
                 }))

@@ -294,7 +294,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "tool.path",
             "Path",
             ["Tools"],
-            Some("7"),
+            None,
             "{points?: [[x,y],...] viewport pixels on the mesh | uvPoints?: [[u,v],...], corners?: [bool,...] up to one per point (true: the curve turns sharply there; missing entries are smooth; applies to supplied points or the current curve), viewport?: [w,h], closed?, fill?, commit?: bool, clear?: bool} — selects the Path tool and edits its curve; commit adds the path to the selected path sublayer (or a new one), painted with the current brush or filled when closed and filled. While a stored path is edited (path.edit), changes repaint it at once",
             always,
             path
@@ -520,19 +520,10 @@ fn changed_tiles(before: &PixelStore, after: &PixelStore, eid: LayerId) -> BTree
 
     let mut tiles = BTreeSet::new();
     for channel in channels {
-        let (before_image, after_image) = (before_images.get(&channel), after_images.get(&channel));
-        let Some(image) = before_image.or(after_image) else { continue };
-        for ty in 0..image.tiles_y() {
-            for tx in 0..image.tiles_x() {
-                let same = match (before_image.and_then(|i| i.tile_handle(tx, ty)), after_image.and_then(|i| i.tile_handle(tx, ty))) {
-                    (None, None) => true,
-                    (Some(before_tile), Some(after_tile)) => Arc::ptr_eq(before_tile, after_tile),
-                    _ => false,
-                };
-                if !same {
-                    tiles.insert((tx, ty));
-                }
-            }
+        if let Some(&image) = before_images.get(&channel) {
+            tiles.extend(image.changed_tiles(after_images.get(&channel).copied()));
+        } else if let Some(image) = after_images.get(&channel) {
+            tiles.extend(image.allocated());
         }
     }
     tiles

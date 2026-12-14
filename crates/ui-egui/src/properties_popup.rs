@@ -30,7 +30,7 @@ pub fn area_id() -> egui::Id {
     egui::Id::unique("properties_popup")
 }
 
-/// Opens the popup on a plain right click in a view; right drags and modified clicks keep their gestures
+/// Opens the popup for a routed context click while leaving drags to their gestures
 pub(crate) fn open_on_right_click(app: &mut TextureCraftApp, ui: &Ui, response: &egui::Response, view: Rect, gesture_key_held: bool) {
     let free = app.ui.mode == Mode::Painting
         && app.properties_popup.is_none()
@@ -39,7 +39,7 @@ pub(crate) fn open_on_right_click(app: &mut TextureCraftApp, ui: &Ui, response: 
         && !gesture_key_held
         && !crate::viewport::focus_picking(ui.ctx())
         && crate::generator_point_pick::armed(ui.ctx()).is_none()
-        && ui.input(|input| input.modifiers.is_none());
+        && ui.input(|input| app.bindings.mouse(crate::keymap::Mouse::Context, input.modifiers));
 
     if !free || !response.clicked_by(PointerButton::Secondary) {
         return;

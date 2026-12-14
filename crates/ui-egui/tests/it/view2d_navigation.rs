@@ -182,7 +182,12 @@ fn alt_right_drag_zooms_in_to_the_right_and_out_upwards_as_measured() {
 fn alt_middle_and_ctrl_alt_left_pan_one_to_one_and_plain_middle_still_pans() {
     // A real Ctrl press sets both `ctrl` and `command`
     let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
-    let cases = [(PointerButton::Middle, Modifiers::ALT), (PointerButton::Primary, Modifiers::ALT | ctrl), (PointerButton::Middle, Modifiers::NONE)];
+    let cases = [
+        (PointerButton::Primary, Modifiers::MAC_CMD | Modifiers::COMMAND | Modifiers::ALT),
+        (PointerButton::Middle, Modifiers::ALT),
+        (PointerButton::Primary, Modifiers::ALT | ctrl),
+        (PointerButton::Middle, Modifiers::NONE),
+    ];
     for (button, modifiers) in cases {
         let (mut harness, view) = app();
         let before = painted(&harness);
@@ -286,6 +291,55 @@ fn painting_follows_the_turned_view() {
 }
 
 #[test]
+fn brush_toggles_preserve_the_chosen_symmetry_axes() {
+    let (mut harness, _) = app();
+    harness.state_mut().session.tool.brush.symmetry.y = true;
+    harness.state_mut().session.tool.brush.symmetry.enabled = false;
+    press(&mut harness, Key::L);
+    assert!(harness.state().session.tool.brush.symmetry.any());
+    press(&mut harness, Key::L);
+    let symmetry = harness.state().session.tool.brush.symmetry;
+    assert!(!symmetry.any() && symmetry.y);
+    press(&mut harness, Key::D);
+    assert!(harness.state().session.tool.brush.lazy > 0.0);
+    press(&mut harness, Key::D);
+    assert_eq!(harness.state().session.tool.brush.lazy, 0.0);
+}
+
+#[test]
+fn ctrl_alt_can_start_panning_during_a_primary_tool_drag_in_either_view() {
+    for layout in [ViewLayout::Only2D, ViewLayout::Only3D] {
+        let (mut h, view) = app();
+        h.state_mut().ui.layout = layout;
+        h.run_steps(4);
+        let pos = start(view);
+        let button = PointerButton::Primary;
+        h.hover_at(pos);
+        h.run_steps(2);
+        h.event(Event::PointerButton { pos, button, pressed: true, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+        h.hover_at(pos + vec2(12.0, 0.0));
+        h.run_steps(2);
+        let camera = h.state().session.camera;
+        let pan = h.state().ui.uv_pan;
+        let modifiers = Modifiers::CTRL | Modifiers::COMMAND | Modifiers::ALT;
+        h.event(Event::ModifiersChanged(modifiers));
+        h.run_steps(2);
+        let end = pos + vec2(80.0, 30.0);
+        h.hover_at(end);
+        h.run_steps(2);
+        h.event(Event::PointerButton { pos: end, button, pressed: false, modifiers });
+        h.run_steps(2);
+        if layout == ViewLayout::Only2D {
+            assert_ne!(h.state().ui.uv_pan, pan);
+        } else {
+            assert_ne!(h.state().session.camera.target, camera.target);
+            assert_eq!(h.state().session.camera.yaw, camera.yaw);
+        }
+    }
+}
+
+#[test]
 fn ctrl_alt_left_pans_the_3d_camera_and_neither_orbits_it_nor_adjusts_the_brush() {
     let (mut harness, _) = app();
     harness.state_mut().ui.layout = ViewLayout::Only3D;
@@ -293,9 +347,11 @@ fn ctrl_alt_left_pans_the_3d_camera_and_neither_orbits_it_nor_adjusts_the_brush(
     let view = harness.state().viewport_rect;
     let (camera, brush) = (harness.state().session.camera, harness.state().session.tool.brush.clone());
 
-    // A real Ctrl press sets both `ctrl` and `command`
-    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
-    drag(&mut harness, PointerButton::Primary, Modifiers::ALT | ctrl, start(view), vec2(80.0, 30.0));
+    for modifier in [Modifiers::CTRL, Modifiers::MAC_CMD] {
+        let before = harness.state().session.camera;
+        drag(&mut harness, PointerButton::Primary, Modifiers::ALT | Modifiers::COMMAND | modifier, start(view), vec2(80.0, 30.0));
+        assert_ne!(harness.state().session.camera.target, before.target);
+    }
 
     let after = harness.state().session.camera;
     assert!(after.target != camera.target, "the camera panned");
@@ -317,4 +373,53 @@ fn f_in_baking_mode_resets_the_2d_view_that_baking_draws() {
     harness.run_steps(4);
     let ui = &harness.state().ui;
     assert_eq!((ui.uv_zoom, ui.uv_pan, ui.uv_rotation), (1.0, [0.0, 0.0], 0.0));
+}
+
+#[test]
+fn on_mac_middle_drag_zooms_instead_of_panning() {
+    let (mut harness, view) = app();
+    harness.ctx.set_os(egui::os::OperatingSystem::Mac);
+    let before = painted(&harness);
+    drag(&mut harness, PointerButton::Middle, Modifiers::NONE, start(view), egui::vec2(35.0, 20.0));
+    let ui = &harness.state().ui;
+    assert_ne!(ui.uv_zoom, 1.0);
+    assert_eq!((ui.uv_pan, painted(&harness)), ([0.0, 0.0], before));
+}
+
+#[test]
+fn a_rebound_rotation_does_not_paint_or_change_the_brush() {
+    let (mut harness, view) = app();
+    harness.state_mut().ui.keymap.insert("mouse.rotate".into(), "Alt+Shift+MMB".into());
+    let before = painted(&harness);
+    let brush = harness.state().session.tool.brush.clone();
+
+    drag(&mut harness, PointerButton::Middle, Modifiers::ALT | Modifiers::SHIFT, start(view), vec2(80.0, 0.0));
+
+    assert_ne!(harness.state().ui.uv_rotation, 0.0);
+    assert_eq!(painted(&harness), before);
+    assert_eq!(harness.state().session.tool.brush, brush);
+}
+
+#[test]
+fn swapping_tool_and_menu_buttons_moves_the_tool_in_the_view() {
+    let (mut harness, view) = app();
+    let before = painted(&harness);
+    harness.state_mut().ui.keymap.insert("mouse.tool".into(), "RMB".into());
+    harness.run_steps(2);
+    drag(&mut harness, PointerButton::Secondary, Modifiers::NONE, start(view), vec2(35.0, 16.0));
+    assert_ne!(painted(&harness), before);
+}
+
+#[test]
+fn a_saved_plain_click_command_cannot_take_painting_away() {
+    let (mut harness, view) = app();
+    let before = painted(&harness);
+    harness.state_mut().ui.keymap.insert("mouse.tool".into(), String::new());
+    harness.state_mut().ui.keymap.insert("ui.hideUi".into(), "LMB".into());
+    harness.run_steps(2);
+
+    drag(&mut harness, PointerButton::Primary, Modifiers::NONE, start(view), vec2(35.0, 16.0));
+
+    assert!(!harness.state().ui.hide_ui);
+    assert_ne!(painted(&harness), before);
 }

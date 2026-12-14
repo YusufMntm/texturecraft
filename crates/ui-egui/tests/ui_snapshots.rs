@@ -14,6 +14,10 @@ use texturecraft_ui_egui::state::Mode;
 use texturecraft_ui_egui::theme::Brightness;
 use texturecraft_ui_egui::titlebar::TitleBar;
 
+#[path = "ui_snapshots/capture.rs"]
+mod snapshot;
+use snapshot::capture;
+
 #[path = "ui_snapshots/dropped_path.rs"]
 mod dropped_path;
 
@@ -38,22 +42,7 @@ fn save(harness: &mut Harness<'_, TextureCraftApp>, dir: &Path, name: &str) {
         harness.run_steps(1);
     }
     harness.run_steps(2);
-    let img = harness.render().unwrap_or_else(|e| panic!("{name}: {e}"));
-    let path = dir.join(format!("{name}.png"));
-    img.save(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-
-    let control_roles = [egui::Role::Button, egui::Role::CheckBox, egui::Role::ComboBox, egui::Role::Slider, egui::Role::SpinButton, egui::Role::TextInput];
-    let control_tree = control_roles
-        .into_iter()
-        .flat_map(|role| harness.query_all_by_role(role).map(move |control| (role, control)))
-        .filter_map(|(role, control)| {
-            let node = control.accesskit_node();
-            node.label().map(|label| format!("{role:?} {label}: disabled={}, checked={:?}", node.is_disabled(), node.toggled()))
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::fs::write(dir.join(format!("{name}.txt")), control_tree).unwrap();
-    eprintln!("wrote {}", path.display());
+    capture(harness, dir, name);
 }
 
 #[test]
@@ -271,6 +260,7 @@ fn pbr_drop_candidates_and_project_replacement() {
     for file in &files {
         std::fs::write(file, b"fixture").unwrap();
     }
+
     let reference = texturecraft_engine::formats::gray16_png(2, 2, [0.5; 4].into_iter()).unwrap();
     std::fs::write(&files[2], reference).unwrap();
 
@@ -281,12 +271,19 @@ fn pbr_drop_candidates_and_project_replacement() {
         .wgpu()
         .with_context_setup(texturecraft_ui_egui::framework::install_headless)
         .build_eframe(|context| TextureCraftApp::new(context, session));
+
     harness.input_mut().dropped_files = files.iter().cloned().map(dropped_path::handle).collect();
     harness.run_steps(1);
+
     assert!(harness.state().pbr_import.is_some());
-    assert!(harness.state().session.doc.resources.keys().any(|name| name.contains("reference.png")));
+    let pending = harness.state().ui.windows.import_resources.as_ref().expect("loose image queued for Import Resources");
+    assert_eq!(pending.rows.len(), 1);
+    assert_eq!(pending.rows[0].path, files[2]);
+    assert!(!harness.state().session.doc.resources.keys().any(|name| name.contains("reference.png")));
     assert!(!harness.state().session.doc.resources.keys().any(|name| name.contains("m_albedo")));
+
     harness.run_steps(3);
+
     assert!(harness.query_by_label("2 files ignored").is_none());
     assert!(harness.query_by_label("1 files ignored").is_some());
     assert!(harness.get_all_by_role(egui::Role::ComboBox).any(|node| node.value().as_deref() == Some("m_albedo_4k.png")));
@@ -294,9 +291,14 @@ fn pbr_drop_candidates_and_project_replacement() {
 
     assert!(harness.state_mut().run("project.new", serde_json::json!({"mesh": "not-a-mesh"})).is_none());
     assert!(harness.state().pbr_import.is_some());
+
     assert!(harness.state_mut().run("project.new", serde_json::json!({"resolution": 128})).is_some());
+    harness.run_steps(1);
+
     assert!(harness.state().pbr_import.is_none());
+    assert!(harness.state().ui.windows.import_resources.is_none());
     assert!(texturecraft_ui_egui::pbr_import::dropped(harness.state_mut(), &files[1..]).is_empty());
+
     std::fs::remove_dir_all(source_dir).unwrap();
 }
 
@@ -348,9 +350,7 @@ fn rendering_mode_snapshots() {
         harness.run_steps(1);
         harness.render().unwrap();
     }
-    let moving_path = output_dir.join("rendering-moving.png");
-    harness.render().unwrap().save(&moving_path).unwrap();
-    eprintln!("wrote {}", moving_path.display());
+    capture(&mut harness, &output_dir, "rendering-moving");
 
     for _ in 0..45 {
         harness.run_steps(1);
@@ -649,6 +649,7 @@ fn smart_mask_shelf_snapshot() {
         if texturecraft_engine::smart_masks::SMART_MASKS.iter().all(|preset| thumbnails.smart_mask(&context, preset.id).is_some()) {
             break;
         }
+
         assert!(started.elapsed() < std::time::Duration::from_secs(60), "smart mask thumbnails did not arrive");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -664,6 +665,7 @@ fn smart_mask_shelf_snapshot() {
         if harness.state_mut().thumbs.rendered_big(&context, &preview, 256).is_some() {
             break;
         }
+
         assert!(started.elapsed() < std::time::Duration::from_secs(60), "smart mask hover preview did not arrive");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -706,6 +708,7 @@ fn smart_material_shelf_snapshot() {
         if MATERIALS.iter().filter(|material| material.smart).all(|material| thumbnails.material(&context, material.id).is_some()) {
             break;
         }
+
         assert!(started.elapsed() < std::time::Duration::from_secs(120), "smart material thumbnails did not arrive");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -721,6 +724,7 @@ fn smart_material_shelf_snapshot() {
         if harness.state_mut().thumbs.rendered_big(&context, &preview, 256).is_some() {
             break;
         }
+
         assert!(started.elapsed() < std::time::Duration::from_secs(60), "smart material hover preview did not arrive");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -3633,6 +3637,8 @@ fn export_window_snapshots() {
         set.name = format!("Set {}", session.doc.project.texture_sets.len() + 1);
         session.doc.project.texture_sets.push(set);
     }
+    session.sync_caches().unwrap();
+
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1112.0, 662.0))
         .with_pixels_per_point(2.0)

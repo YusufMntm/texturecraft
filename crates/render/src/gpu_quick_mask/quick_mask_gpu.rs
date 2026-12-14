@@ -1,4 +1,6 @@
-use super::{BTreeMap, DeviceExt, QuickMaskAlpha, QuickMaskOverlay, TileImage, coverage_texture, upload_coverage};
+use super::{BTreeMap, QuickMaskAlpha, QuickMaskOverlay, TileImage, coverage_texture, upload_coverage};
+use crate::buffer_init::BufferInit as _;
+use crate::cached_pipelines::CachedPipelines as _;
 
 pub(crate) struct QuickMaskGpu {
     pub(crate) pipeline: wgpu::RenderPipeline,
@@ -37,7 +39,7 @@ impl QuickMaskGpu {
             label: Some("tc_quick_mask"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/quick_mask.wgsl").into()),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.cached_render_pipeline(wgpu::RenderPipelineDescriptor {
             label: Some("tc_quick_mask"),
             layout: Some(&layout),
             vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
@@ -92,7 +94,7 @@ impl QuickMaskGpu {
             None => (self.empty.clone(), 0.0, false),
         };
         let params = [extent.0, extent.1, u32::from(overlay.inverted), u32::from(erase), opacity.to_bits(), 0, 0, 0];
-        let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniforms = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_quick_mask_params"),
             contents: bytemuck::cast_slice(&params),
             usage: wgpu::BufferUsages::UNIFORM,

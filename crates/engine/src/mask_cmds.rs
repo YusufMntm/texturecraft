@@ -123,7 +123,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "effect.moveUp",
             "Move effect up",
             ["Layers"],
-            Some("Alt+Up"),
+            None,
             "{effect?: the selected effect} — one place up its stack (applied later)",
             has_layer,
             |s, p| step_effect(s, p, EffectStep::Up)
@@ -132,7 +132,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "effect.moveDown",
             "Move effect down",
             ["Layers"],
-            Some("Alt+Down"),
+            None,
             "{effect?: the selected effect} — one place down its stack (applied earlier)",
             has_layer,
             |s, p| step_effect(s, p, EffectStep::Down)
@@ -162,6 +162,7 @@ fn add_mask(s: &mut Session, p: &Value, bg: MaskBackground) -> Result<Value> {
         if l.mask.is_some() {
             return Err(EngineError::Other(format!("\"{}\" already has a mask", l.name)));
         }
+
         l.mask = Some(Mask::new(bg));
         s.target = StackTarget::Mask;
         Ok(())
@@ -462,6 +463,7 @@ fn wear_from(command: &str, params: &Value, generator: &mut Generator) -> Result
         if generator.kind == GeneratorKind::FiberGlassEdgeWear {
             return Err(bad(command, format!("{} requires wear controls such as wearLevel or wearContrast", generator.kind.label())));
         }
+
         generator.wear = None;
         return Ok(());
     }
@@ -591,12 +593,14 @@ fn section_from(command: &str, params: &Value, generator: &mut Generator) -> Res
                 "level, softness, noise, offset and direction drive the earlier model: give them or the section and light controls, not both",
             ));
         }
+
         if kind == GeneratorKind::WorldSpaceNormals {
             return Err(bad(
                 command,
                 "World Space Normals has section controls only (sectionBalance, topBottomWeight…), no level, softness, noise, offset or direction",
             ));
         }
+
         generator.section = None;
         generator.light = None;
         return Ok(());

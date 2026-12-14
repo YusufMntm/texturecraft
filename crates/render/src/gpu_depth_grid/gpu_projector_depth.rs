@@ -2,8 +2,9 @@
 //! raster's own setup (`GridSetup`) and to its rules, on every cell of the grid: no coarser grid
 //! for a mesh whose triangles cover many cells.
 
+use crate::buffer_init::BufferInit as _;
+use crate::cached_pipelines::CachedPipelines as _;
 use texturecraft_compose::projector_depth::{EDGE_TOLERANCE, MAX_SLOPE, MIN_SCREEN_AREA};
-use wgpu::util::DeviceExt;
 
 use super::GridJob;
 
@@ -17,6 +18,7 @@ const ROW_STRIDE: u32 = 65_535 * WORKGROUP;
 const MAX_CELLS_PER_INVOCATION: u32 = 32_768;
 
 /// The compiled passes of projector_depth.wgsl
+#[derive(Clone)]
 pub(crate) struct GpuProjectorDepth {
     layout: wgpu::BindGroupLayout,
     clear: wgpu::ComputePipeline,
@@ -64,7 +66,7 @@ impl GpuProjectorDepth {
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/projector_depth.wgsl").into()),
         });
         let pipeline = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: Some("tc_projector_depth"),
                 layout: Some(&pipeline_layout),
                 module: &module,
@@ -129,7 +131,7 @@ impl GpuProjectorDepth {
         let init = |label: &str, contents: &[u8]| {
             // A binding needs at least one element
             let contents = if contents.is_empty() { &[0; 16][..] } else { contents };
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE })
+            device.buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE })
         };
         let scratch = |label: &str, size: u64| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -139,7 +141,7 @@ impl GpuProjectorDepth {
                 mapped_at_creation: false,
             })
         };
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_projector_depth_params"),
             contents: bytemuck::cast_slice(&params),
             usage: wgpu::BufferUsages::UNIFORM,

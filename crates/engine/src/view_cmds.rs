@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "viewport.frameSelection",
             "Frame texture set",
             ["Viewport"],
-            Some("Shift+F"),
+            None,
             "{} → the camera, framing the active texture set's geometry",
             always,
             |s, _| frame_target(s, FrameTarget::Selection)

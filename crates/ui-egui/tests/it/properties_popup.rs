@@ -89,6 +89,20 @@ fn drag(harness: &mut Harness<'_, TextureCraftApp>, button: PointerButton, from:
 }
 
 #[test]
+fn a_modified_context_shortcut_opens_the_popup() {
+    let mut h = harness();
+    h.state_mut().ui.keymap.insert("mouse.context".into(), "Shift+LMB".into());
+    let pos = view_center(&h);
+    h.hover_at(pos);
+    h.event(Event::ModifiersChanged(Modifiers::SHIFT));
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT });
+        h.run_steps(SETTLE_FRAMES);
+    }
+    assert!(is_open(&h));
+}
+
+#[test]
 fn a_right_click_opens_the_popup_at_the_cursor_in_both_views() {
     let mut harness = harness();
     let center = view_center(&harness);

@@ -19,6 +19,7 @@ use craft_image_codecs::{ChannelLayout, EncodeOptions, Format as CodecFormat, Im
 use icu_normalizer::DecomposingNormalizerBorrowed;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use texturecraft_compose::orm_export::OrmExportDevice;
 use texturecraft_compose::{BakedMaps, Composite, SeamPaddingInput};
 use texturecraft_core::{AoMixing, BakedMap, BlockScales, Channel, ChannelKind, NormalFormat, Project, TextureSet};
 use texturecraft_geom::glam::Vec3;
@@ -81,12 +82,15 @@ pub fn template_error(template: &str) -> Option<String> {
     if template.trim().is_empty() || template.len() > MAX_TEMPLATE {
         return Some(format!("file name \"{template}\" is empty or longer than {MAX_TEMPLATE} bytes"));
     }
+
     if template.contains('\\') || template.contains("..") || template.chars().any(char::is_control) {
         return Some(format!("file name \"{template}\" contains a backslash, \"..\" or a control character"));
     }
+
     if template.split('/').any(|segment| segment.trim().is_empty()) {
         return Some(format!("file name \"{template}\" starts or ends with \"/\" or has an empty folder name"));
     }
+
     let mut rest = template;
     while let Some(i) = rest.find('$') {
         let tail = rest.get(i..).unwrap_or_default();
@@ -1374,7 +1378,7 @@ fn render_planned_maps_within(input: &ExportInput, options: &ExportOptions, plan
     let mut rendered = Vec::new();
 
     // The caller keeps every file, so one at a time costs nothing
-    render_planned_maps_streaming_within(input, options, planned, budget, 0, &mut |files| {
+    render_planned_maps_streaming_within(input, options, planned, budget, 0, None, &mut |files| {
         rendered.extend(files);
         Ok(())
     })?;
@@ -1393,7 +1397,19 @@ pub fn render_planned_maps_streaming(
     working_budget_bytes: u64,
     sink: &mut dyn FnMut(Vec<ExportedFile>) -> Result<()>,
 ) -> Result<()> {
-    render_planned_maps_streaming_within(input, options, planned, PsdBudget::TARGET, working_budget_bytes, sink)
+    render_planned_maps_with_device(input, options, planned, working_budget_bytes, None, sink)
+}
+
+/// Use the application's device for compatible output maps while keeping CPU export available for every format.
+pub fn render_planned_maps_with_device(
+    input: &ExportInput,
+    options: &ExportOptions,
+    planned: Vec<PlannedFile>,
+    working_budget_bytes: u64,
+    device: Option<&dyn OrmExportDevice>,
+    sink: &mut dyn FnMut(Vec<ExportedFile>) -> Result<()>,
+) -> Result<()> {
+    render_planned_maps_streaming_within(input, options, planned, PsdBudget::TARGET, working_budget_bytes, device, sink)
 }
 
 fn render_planned_maps_streaming_within(
@@ -1402,6 +1418,7 @@ fn render_planned_maps_streaming_within(
     planned: Vec<PlannedFile>,
     budget: PsdBudget,
     working_budget_bytes: u64,
+    device: Option<&dyn OrmExportDevice>,
     sink: &mut dyn FnMut(Vec<ExportedFile>) -> Result<()>,
 ) -> Result<()> {
     if planned.is_empty() {
@@ -1452,9 +1469,9 @@ fn render_planned_maps_streaming_within(
 
         // A lone file leaves the parallel work to its own rows
         let rendered: Vec<Result<ExportedFile>> = if jobs.len() > 1 {
-            jobs.into_par_iter().map(|(file, psd_size)| render_planned_file(&renderer, file, psd_size)).collect()
+            jobs.into_par_iter().map(|(file, psd_size)| render_planned_file(&renderer, file, psd_size, device)).collect()
         } else {
-            jobs.into_iter().map(|(file, psd_size)| render_planned_file(&renderer, file, psd_size)).collect()
+            jobs.into_iter().map(|(file, psd_size)| render_planned_file(&renderer, file, psd_size, device)).collect()
         };
 
         // The first failing file in export order is the error
@@ -1464,9 +1481,21 @@ fn render_planned_maps_streaming_within(
     Ok(())
 }
 
-fn render_planned_file(renderer: &MapRenderer, planned_file: PlannedFile, psd_size: Option<(u32, u32)>) -> Result<ExportedFile> {
+fn render_planned_file(
+    renderer: &MapRenderer,
+    planned_file: PlannedFile,
+    psd_size: Option<(u32, u32)>,
+    device: Option<&dyn OrmExportDevice>,
+) -> Result<ExportedFile> {
     if let Some(size) = psd_size {
         return layered_psd::render_psd(renderer, planned_file, size);
+    }
+
+    if let Some((size, pixels)) = device.and_then(|device| renderer.pack_orm(&planned_file, device)) {
+        let image =
+            CodecImage::from_raw(size.0, size.1, ChannelLayout::Rgb, SampleType::U8, pixels).map_err(|error| FormatError::Invalid(error.to_string()))?;
+        let bytes = write_raster(&image, CodecFormat::Png).map_err(|error| FormatError::Invalid(error.to_string()))?;
+        return Ok(ExportedFile { name: planned_file.name, bytes, width: size.0, height: size.1, warnings: planned_file.warnings });
     }
 
     let map = renderer.render(planned_file.map, planned_file.tile, planned_file.format, planned_file.bit_depth)?;
@@ -1636,6 +1665,7 @@ fn resize(data: Vec<f32>, from: (u32, u32), n: usize, to: (u32, u32)) -> Vec<f32
     if to == from || from.0 == 0 || from.1 == 0 || to.0 == 0 || to.1 == 0 {
         return data;
     }
+
     let ((r, rh), (t, th)) = ((from.0 as usize, from.1 as usize), (to.0 as usize, to.1 as usize));
     let mut out = vec![0.0f32; t * th * n];
     let px = |x: usize, y: usize, k: usize| data.get((y * r + x) * n + k).copied().unwrap_or(0.0);
@@ -2097,7 +2127,12 @@ fn create_export_folders(root: &cap_std::fs::Dir, rel: &std::path::Path) -> Resu
             }
             Ok(meta) if meta.file_type().is_dir() => {}
             Ok(_) => return Err(FormatError::Invalid(format!("\"{}\" cannot use an existing file as a folder", rel.display()))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => root.create_dir(&prefix)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(windows)]
+                crate::windows_export::with_child(root, &prefix, |child| std::fs::create_dir(child))?;
+                #[cfg(not(windows))]
+                root.create_dir(&prefix)?;
+            }
             Err(error) => return Err(error.into()),
         }
     }

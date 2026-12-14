@@ -1,4 +1,4 @@
-//! The layers under the pointer while R is held over the 3D view: a label names the top one live, and a click lists every layer there to pick from
+//! The layers under the pointer while the assigned selection key is held over the 3D view: a label names the top one live, and a click lists every layer there to pick from
 
 use egui::{Color32, Key, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::json;
@@ -37,7 +37,7 @@ const CHANNELS_FONT_SIZE: f32 = 11.0;
 /// Width of the accent edge around the focused row (points)
 const FOCUS_EDGE_WIDTH: f32 = 1.0;
 
-/// The list of layers laying something down where R + click landed
+/// The list of layers laying something down where the selection click landed
 #[derive(Debug, PartialEq)]
 pub struct LayerPickList {
     /// Where the click landed on screen, and in viewport pixels for `layer.pickAt`
@@ -60,7 +60,7 @@ pub struct LayerPickList {
 /// The cached label for the texel under the pointer: (texture set, texel, document revision, view) and its text
 type HoverLabel = ((usize, (u32, u32), u64, ViewMode), String);
 
-/// R + click at `at` (`point` in viewport pixels) in the view `bounds`: one layer there is selected straight away, several open the list
+/// Pick at `at` (`point` in viewport pixels) in the view `bounds`: one layer there is selected straight away, several open the list
 pub(crate) fn click(app: &mut TextureCraftApp, at: Pos2, point: Vec2, bounds: Rect) {
     let viewport = app.session.viewport;
     match app.session.layers_under(point, viewport) {

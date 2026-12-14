@@ -17,7 +17,9 @@ use craft_host::target::ShellInfo;
 use craft_host::{AppInfo, Host};
 use craft_keymap::Overrides;
 use craft_ui::fonts::{I18nScripts, SystemFonts, UiFonts};
-use craft_ui::runtime::commands::{ChromeCommand, CommandInput, CommandSet as _, EditCommands, NavCommand, QuitCommand};
+#[cfg(not(target_arch = "wasm32"))]
+use craft_ui::runtime::commands::EditCommands;
+use craft_ui::runtime::commands::{ChromeCommand, CommandInput, CommandSet as _, NavCommand, QuitCommand};
 use craft_ui::runtime::env::{RootEnv, Scale};
 use craft_ui::runtime::focus::{EditSet, KeyUse};
 use craft_ui::runtime::frame::{ChromeToggle, FrameInput, FrameOutput};
@@ -28,6 +30,13 @@ use craft_window::system::WindowSystem;
 use egui::ViewportId;
 
 use crate::TextureCraftApp;
+
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+mod pen_contact_filter;
+#[cfg(any(windows, all(test, not(target_arch = "wasm32"))))]
+pub(crate) mod pen_contacts;
+#[cfg(windows)]
+pub use pen_contacts::PenContacts;
 
 /// Each pass of the root window, first in `App::ui`: hands the runtime the native window it answers the hit test of
 /// (Windows) and fits the window to its monitor once.
@@ -49,7 +58,13 @@ fn install_with(ctx: &egui::Context, shell: ShellInfo, windows: Arc<dyn WindowSy
         spec = spec.frame(frame);
     }
 
-    embed::install(ctx, spec, &ui_fonts()).map(drop).map_err(|error| format!("the UI runtime could not be installed: {error}"))
+    embed::install(ctx, spec, &ui_fonts()).map_err(|error| format!("the UI runtime could not be installed: {error}"))?;
+
+    // Let the runtime track the pen before hiding its touch events from egui
+    #[cfg(windows)]
+    ctx.add_plugin(pen_contact_filter::PenContactFilter);
+
+    Ok(())
 }
 
 /// Installs the runtime on the desktop window's context, once, before the first pass, with the window's `frame`
@@ -76,9 +91,8 @@ pub(crate) fn host() -> Arc<Host> {
     )
 }
 
-/// TextureCraft's own shortcut table keeps the keys the framework binds by default: Ctrl+Q is `ui.quit`, F6 is
-/// `camera.orthographic` (and Shift+F6 stays free for it), so the framework's quit and pane moves are unbound, as is
-/// Shift+Tab's panels toggle except tools (TextureCraft has one Hide UI, on Tab).
+/// TextureCraft's keymap owns Quit and uses F6 for the orthographic camera. Unbind the framework's quit,
+/// pane switching and Shift+Tab panel toggle. TextureCraft uses Tab for Hide UI.
 /// Overrides are keyed by command id, which the command sets give.
 fn command_overrides() -> Arc<Overrides> {
     static OVERRIDES: OnceLock<Arc<Overrides>> = OnceLock::new();
@@ -109,8 +123,9 @@ impl TextureCraftApp {
     /// TextureCraft's own egui modals shows in the root window, the runtime blocks the panels floated into windows of
     /// their own.
     pub(crate) fn frame_input(&mut self, ctx: &egui::Context, output: FrameOutput, scale: f32) -> FrameInput {
+        let editing = self.ui.windows.editing_shortcuts();
         for (viewport, toggle) in &output.chrome_toggles {
-            if *viewport == ViewportId::ROOT && *toggle == ChromeToggle::Panels {
+            if !editing && *viewport == ViewportId::ROOT && *toggle == ChromeToggle::Panels {
                 self.ui.hide_ui = !self.ui.hide_ui;
             }
         }
@@ -127,7 +142,7 @@ impl TextureCraftApp {
         }
 
         // Hide UI on another key leaves Tab to focus traversal and the shortcuts
-        root.tab_toggles_chrome = crate::keymap::shortcut_of(&self.ui.keymap, "ui.hideUi") == Some("Tab");
+        root.tab_toggles_chrome = !editing && crate::keymap::shortcut_of(&self.ui.keymap, "ui.hideUi") == Some("Tab");
         let app_modal = crate::docking::input_blocked(self, ctx).then_some(ViewportId::ROOT);
         FrameInput::new(root).commands(CommandInput::new().overrides(command_overrides())).host(Arc::clone(&self.framework_host)).app_modal(app_modal)
     }
@@ -230,10 +245,17 @@ mod tests {
         let layers = |h: &Harness<'_, TextureCraftApp>| h.state().session.doc.project.layers.len();
         let before = layers(&h);
 
+        let (release, hold) = crate::paint_release::tests::held(h.state().session.project_id, 1);
+        h.state_mut().paint_release = release;
         let mut output = FrameOutput::default();
         output.fired.push(fired(EditCommands::Copy));
         h.state_mut().frame_input(&ctx, output, 1.0);
         h.run_steps(3);
+
+        assert!(h.state().session.clipboard.is_none(), "floating Copy must wait for the pending paint");
+        drop(hold);
+        h.run_steps(3);
+
         assert!(h.state().session.clipboard.is_some(), "the fired Copy copied the layer");
         assert_eq!(layers(&h), before);
 
@@ -241,6 +263,7 @@ mod tests {
         output.fired.push(fired(EditCommands::Paste));
         h.state_mut().frame_input(&ctx, output, 1.0);
         h.run_steps(3);
+
         assert_eq!(layers(&h), before + 1, "the fired Paste pasted the layer once");
     }
 }

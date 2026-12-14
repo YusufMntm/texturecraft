@@ -55,15 +55,18 @@ pub(crate) fn show(app: &mut TextureCraftApp, ui: &Ui, rect: Rect, view: NavView
     let Some(strip) = strip_rect(rect, view) else { return };
     let tokens = Tokens::get(ui.ctx());
     let area_id = ui.scope_id().with(("nav_buttons", view));
+    let zoom_axis = app.ui.prefs.zoom_axis;
+    let invert_zoom = view == NavView::Scene && app.ui.prefs.zoom_inverse;
 
-    // Their own layer above the view, so a press on a button never reaches the view's own painting or camera handling
+    // A separate layer keeps button presses out of painting and camera gestures
     Area::new(area_id).order(Order::Middle).fixed_pos(strip.min).constrain_to(rect).show(ui.ctx(), |ui| {
-        // The whole column and a gap-wide border own a press, so one landing between buttons never reaches the view
+        // Capture presses in the gaps and around the strip too
         ui.allocate_rect(strip.expand(BUTTON_GAP), Sense::click_and_drag());
+
         for &button in view.buttons() {
             let Some(button_rect) = button_rect(rect, view, button) else { continue };
             let response = ui.interact(button_rect, area_id.with(button), Sense::click_and_drag());
-            let response = response.on_hover_text(tr(button.tooltip(view))).on_hover_cursor(CursorIcon::Grab);
+            let response = response.on_hover_text(tr(button.tooltip(zoom_axis, invert_zoom))).on_hover_cursor(CursorIcon::Grab);
             let pressed = response.dragged_by(PointerButton::Primary);
             if pressed {
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
@@ -84,22 +87,29 @@ pub(crate) fn show(app: &mut TextureCraftApp, ui: &Ui, rect: Rect, view: NavView
     });
 }
 
-/// Moves the view by a drag of `delta` points on `button`, at the speeds and in the directions of the mouse shortcuts
+/// Applies a drag of `delta` points on `button`. The UV Zoom button uses its own wheel-based scale.
 fn apply(app: &mut TextureCraftApp, rect: Rect, view: NavView, button: NavButton, delta: Vec2) {
     let size = rect.size();
+
     match (view, button) {
         (NavView::Scene, NavButton::Orbit) => crate::viewport::orbit(app, delta),
         (NavView::Scene, NavButton::Pan) => app.session.camera.pan(delta.x / size.y, delta.y / size.y),
-        (NavView::Scene, NavButton::Zoom) => app.session.camera.zoom(-delta.y * DRAG_ZOOM_PER_POINT * app.ui.prefs.drag_zoom_scale()),
+        (NavView::Scene, NavButton::Zoom) => {
+            // A pending glide would restore its own distance on the next frame
+            app.camera_glide = None;
+            app.session.camera.zoom(app.ui.prefs.drag_zoom_in(delta) * DRAG_ZOOM_PER_POINT);
+        }
         (NavView::Uv, NavButton::Pan) => {
             app.ui.uv_pan[0] += delta.x / size.x * 2.0;
             app.ui.uv_pan[1] -= delta.y / size.y * 2.0;
         }
         (NavView::Uv, NavButton::Zoom) => {
-            // About the view's centre: the wheel zooms about the cursor, which is on the button here
+            // Anchor button drags at the view centre
             let old_zoom = app.ui.uv_zoom;
-            let scroll = -delta.y * UV_DRAG_ZOOM_PER_WHEEL;
-            let new_zoom = (old_zoom * (1.0 + scroll * UV_WHEEL_ZOOM_PER_POINT)).clamp(UV_VIEW_MIN_ZOOM, UV_VIEW_MAX_ZOOM);
+            let zoom_in_points = app.ui.prefs.zoom_axis.zoom_in_points(delta);
+            let zoom_factor = 1.0 + zoom_in_points * UV_DRAG_ZOOM_PER_WHEEL * UV_WHEEL_ZOOM_PER_POINT;
+            let new_zoom = (old_zoom * zoom_factor).clamp(UV_VIEW_MIN_ZOOM, UV_VIEW_MAX_ZOOM);
+
             for axis in 0..2 {
                 app.ui.uv_pan[axis] *= new_zoom / old_zoom;
             }
