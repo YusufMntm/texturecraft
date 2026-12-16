@@ -97,6 +97,9 @@ const fn hex(s: u32) -> Color32 {
     Color32::from_rgb((s >> 16) as u8, (s >> 8) as u8, s as u8)
 }
 
+// Match egui's built-in modal backdrop opacity
+const DIALOG_BACKDROP_ALPHA: u8 = 100;
+
 /// Colors and metrics used across the UI, fetched each frame with [`Tokens::get`]. Never
 /// hard-code a colour elsewhere.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -142,6 +145,8 @@ pub struct Tokens {
     pub viewport_text: Color32,
     /// The accent drawn over the views (its dark-panel shade, whatever the brightness).
     pub viewport_accent: Color32,
+    /// The veil over the interface behind an open dialog, which waits for the dialog's answer.
+    pub backdrop: Color32,
     pub radius: u8,
 }
 
@@ -179,6 +184,7 @@ impl Tokens {
             viewport: hex(0x272b31),
             viewport_text: hex(0x9aa1ad),
             viewport_accent: hex(0xe58a4e),
+            backdrop: Color32::from_black_alpha(DIALOG_BACKDROP_ALPHA),
             radius: 5,
         };
         let light = Tokens { dark: false, text: hex(0x1b1f27), text_strong: hex(0x000000), danger: hex(0xc8372d), warning: hex(0x8f5f00), ..base };

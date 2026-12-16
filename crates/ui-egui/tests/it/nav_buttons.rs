@@ -3,10 +3,12 @@
 
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect, vec2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use texturecraft_ui_egui::TextureCraftApp;
 use texturecraft_ui_egui::nav_buttons::{NavButton, NavView, button_rect};
 use texturecraft_ui_egui::state::{UiState, ViewLayout};
 use texturecraft_ui_egui::ui_state_store::UiStateStore;
+use texturecraft_ui_egui::zoom_axis::ZoomAxis;
 
 mod memory_storage;
 
@@ -55,6 +57,15 @@ fn drag(harness: &mut Harness<'_, TextureCraftApp>, from: Pos2, to: Pos2) {
 fn drag_button(harness: &mut Harness<'_, TextureCraftApp>, view: Rect, kind: NavView, button: NavButton, by: egui::Vec2) {
     let from = button_rect(view, kind, button).expect("the button is shown").center();
     drag(harness, from, from + by);
+}
+
+fn hover_zoom_button(harness: &mut Harness<'_, TextureCraftApp>, view: Rect, kind: NavView) {
+    harness.state_mut().ui.prefs.language = "en".into();
+    harness.ctx.all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let button = button_rect(view, kind, NavButton::Zoom).expect("the Zoom button is shown");
+
+    harness.hover_at(button.center());
+    harness.run_steps(8);
 }
 
 /// What painting changes: the undo steps and the tiles the selected layer's base color has allocated
@@ -152,6 +163,45 @@ fn the_2d_view_pans_and_zooms_with_its_buttons_and_paints_nothing() {
     assert!(harness.state().ui.uv_zoom < zoomed_in, "dragging down zooms out");
     assert_eq!(history(&harness), labels, "nothing painted");
     assert_eq!(harness.state().session.camera, camera, "the 3D camera stays");
+}
+
+#[test]
+fn the_scene_zoom_button_follows_the_horizontal_axis() {
+    let (mut harness, view) = app(ViewLayout::Only3D);
+    harness.state_mut().ui.prefs.zoom_axis = ZoomAxis::Horizontal;
+    let camera_distance = harness.state().session.camera.distance;
+
+    drag_button(&mut harness, view, NavView::Scene, NavButton::Zoom, vec2(0.0, -40.0));
+    let after_vertical_drag = harness.state().session.camera.distance;
+    drag_button(&mut harness, view, NavView::Scene, NavButton::Zoom, vec2(40.0, 0.0));
+
+    assert_eq!(after_vertical_drag, camera_distance);
+    assert!(harness.state().session.camera.distance < camera_distance);
+
+    hover_zoom_button(&mut harness, view, NavView::Scene);
+    assert!(harness.query_all_by_label("Zoom: press and drag right to zoom in, left to zoom out").next().is_some());
+
+    harness.state_mut().ui.prefs.zoom_inverse = true;
+    harness.run_steps(3);
+    assert!(harness.query_all_by_label("Zoom: press and drag left to zoom in, right to zoom out").next().is_some());
+}
+
+#[test]
+fn the_uv_zoom_button_follows_the_horizontal_axis() {
+    let (mut harness, view) = app(ViewLayout::Only2D);
+    harness.state_mut().ui.prefs.zoom_axis = ZoomAxis::Horizontal;
+    let uv_zoom = harness.state().ui.uv_zoom;
+
+    drag_button(&mut harness, view, NavView::Uv, NavButton::Zoom, vec2(0.0, -40.0));
+    let after_vertical_drag = harness.state().ui.uv_zoom;
+    drag_button(&mut harness, view, NavView::Uv, NavButton::Zoom, vec2(40.0, 0.0));
+
+    assert_eq!(after_vertical_drag, uv_zoom);
+    assert!(harness.state().ui.uv_zoom > uv_zoom);
+
+    harness.state_mut().ui.prefs.zoom_inverse = true;
+    hover_zoom_button(&mut harness, view, NavView::Uv);
+    assert!(harness.query_all_by_label("Zoom: press and drag right to zoom in, left to zoom out").next().is_some());
 }
 
 #[test]

@@ -5,7 +5,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable, by};
 use serde_json::{Value, json};
 use texturecraft_engine::compose::ThumbTarget;
-use texturecraft_engine::core::{Channel, LayerId};
+use texturecraft_engine::core::{Channel, EffectKind, LayerId, LayerKind, Source};
 use texturecraft_engine::{StackTarget, execute};
 use texturecraft_ui_egui::TextureCraftApp;
 
@@ -823,6 +823,7 @@ fn properties_top(h: &Harness<'_, TextureCraftApp>) -> f32 {
 #[test]
 fn r_and_a_click_on_the_model_list_the_layers_there_and_a_row_selects_one_without_painting() {
     let (mut h, _) = harness();
+    h.state_mut().ui.keymap.insert("ui.pickLayer".into(), "R".into());
     let session = &mut h.state_mut().session;
     let lower = LayerId(id(execute(session, "layer.add.fill", &json!({"name": "Lower fill", "color": "#aa3322"})).unwrap(), "layer"));
     let upper = LayerId(id(execute(session, "layer.add.fill", &json!({"name": "Upper fill", "color": "#2233aa"})).unwrap(), "layer"));
@@ -897,6 +898,7 @@ fn open_pick_list(h: &mut Harness<'_, TextureCraftApp>) {
 #[test]
 fn the_layer_pick_list_takes_escape_and_its_closing_press_before_an_armed_point_pick() {
     let (mut h, _) = harness();
+    h.state_mut().ui.keymap.insert("ui.pickLayer".into(), "R".into());
     let view = two_fills(&mut h);
     execute(&mut h.state_mut().session, "mask.add.black", &Value::Null).unwrap();
     let effect = id(execute(&mut h.state_mut().session, "effect.add.generator", &json!({"generator": "3dDistance"})).unwrap(), "effect");
@@ -929,6 +931,7 @@ fn the_layer_pick_list_takes_escape_and_its_closing_press_before_an_armed_point_
 #[test]
 fn the_layer_pick_list_closes_when_the_document_changes() {
     let (mut h, _) = harness();
+    h.state_mut().ui.keymap.insert("ui.pickLayer".into(), "R".into());
     two_fills(&mut h);
     open_pick_list(&mut h);
 
@@ -942,6 +945,7 @@ fn the_layer_pick_list_closes_when_the_document_changes() {
 #[test]
 fn a_press_on_the_2d_view_that_closes_the_layer_pick_list_does_not_paint() {
     let (mut h, _) = harness();
+    h.state_mut().ui.keymap.insert("ui.pickLayer".into(), "R".into());
     two_fills(&mut h);
     execute(&mut h.state_mut().session, "layer.add.paint", &Value::Null).unwrap();
     h.state_mut().ui.layout = texturecraft_ui_egui::state::ViewLayout::Split;
@@ -967,6 +971,7 @@ fn a_press_on_the_2d_view_that_closes_the_layer_pick_list_does_not_paint() {
 #[test]
 fn the_layer_pick_list_closes_when_the_view_changes() {
     let (mut h, _) = harness();
+    h.state_mut().ui.keymap.insert("ui.pickLayer".into(), "R".into());
     two_fills(&mut h);
     open_pick_list(&mut h);
 
@@ -985,6 +990,7 @@ fn the_layer_pick_list_closes_when_the_view_changes() {
 #[test]
 fn r_and_a_click_leaves_an_armed_eyedropper_armed() {
     let (mut h, _) = harness();
+    h.state_mut().ui.keymap.insert("ui.pickLayer".into(), "R".into());
     two_fills(&mut h);
     h.state_mut().picking_color = Some(egui::Id::unique("armed eyedropper"));
     h.run_steps(SETTLE_FRAMES);
@@ -1004,6 +1010,7 @@ fn r_and_a_click_leaves_an_armed_eyedropper_armed() {
 #[test]
 fn a_stroke_released_while_r_is_held_ends() {
     let (mut h, _) = harness();
+    h.state_mut().ui.keymap.insert("ui.pickLayer".into(), "R".into());
     execute(&mut h.state_mut().session, "layer.add.paint", &Value::Null).unwrap();
     h.run_steps(SETTLE_FRAMES);
     let middle = h.state().viewport_rect.center();
@@ -1026,6 +1033,7 @@ fn a_stroke_released_while_r_is_held_ends() {
 #[test]
 fn the_label_under_the_pointer_is_announced_while_r_is_held() {
     let (mut h, _) = harness();
+    h.state_mut().ui.keymap.insert("ui.pickLayer".into(), "R".into());
     let view = two_fills(&mut h);
     h.event(egui::Event::Key { key: egui::Key::R, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
     h.hover_at(view.center());
@@ -1039,6 +1047,7 @@ fn the_label_under_the_pointer_is_announced_while_r_is_held() {
 #[test]
 fn a_long_layer_pick_hint_stays_inside_the_viewport() {
     let (mut harness, _) = harness();
+    harness.state_mut().ui.keymap.insert("ui.pickLayer".into(), "R".into());
     let view = two_fills(&mut harness);
     let layer_name = "Wide fill ".repeat(24);
     execute(&mut harness.state_mut().session, "layer.rename", &json!({"name": layer_name})).unwrap();
@@ -1049,4 +1058,67 @@ fn a_long_layer_pick_hint_stays_inside_the_viewport() {
 
     let hint = harness.query_all(by().label_contains(layer_name.trim())).find(|node| node.accesskit_node().live() == egui::accesskit::Live::Polite).unwrap();
     assert!(view.contains_rect(hint.rect()), "the whole hint fits in the viewport");
+}
+
+/// The row menu's Add bitmap mask opens the texture picker; the pick lands in the layer's existing mask
+#[test]
+fn the_row_menu_adds_a_bitmap_to_the_clicked_layers_mask() {
+    let (mut h, layer) = harness();
+    h.state_mut().ui.prefs.language = "en".into();
+    let row = h.get_by_label("Masked fill").rect();
+    right_click(&mut h, row.center());
+    crate::click_widget(&mut h, egui::Role::Button, "Add bitmap mask");
+    let alpha = texturecraft_engine::paint::alphas::find("round_soft").unwrap();
+    let tile = h.get_by_label(&alpha.label).rect();
+    crate::click_at(&mut h, tile.center());
+
+    let mask = h.state().session.doc.project.layers[&layer].mask.clone().unwrap();
+    let name = texturecraft_engine::fill_alpha::resource_name(alpha);
+    let reads = |kind: &EffectKind| matches!(kind, EffectKind::Fill { source: Source::Image { name: read, .. }, .. } if *read == name);
+    assert_eq!(mask.effects.len(), 2, "the bitmap lands in the existing mask");
+    assert!(mask.effects.iter().any(|effect| reads(&effect.kind)), "{:?}", mask.effects);
+}
+
+/// Ctrl+Alt+C copies the selected layer's mask and Ctrl+Alt+V pastes it on the layer selected then
+#[test]
+fn the_mask_shortcuts_copy_a_mask_to_another_layer() {
+    let (mut h, source) = harness();
+    let other = LayerId(id(execute(&mut h.state_mut().session, "layer.add.fill", &json!({"name": "Plain fill"})).unwrap(), "layer"));
+    h.state_mut().run("layer.select", json!({"layer": source.0}));
+    h.run_steps(SETTLE_FRAMES);
+    h.state_mut().ui.keymap.insert("mask.copy".into(), "Ctrl+Alt+C".into());
+    h.state_mut().ui.keymap.insert("mask.paste".into(), "Ctrl+Alt+V".into());
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::C);
+    h.run_steps(SETTLE_FRAMES);
+    h.state_mut().run("layer.select", json!({"layer": other.0}));
+    h.run_steps(SETTLE_FRAMES);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::ALT, egui::Key::V);
+    h.run_steps(SETTLE_FRAMES);
+
+    let project = &h.state().session.doc.project;
+    let kinds = |layer: LayerId| project.layers[&layer].mask.as_ref().map(|mask| mask.effects.iter().map(|effect| effect.kind.clone()).collect::<Vec<_>>());
+    assert!(kinds(other).is_some_and(|pasted| !pasted.is_empty() && Some(pasted) == kinds(source)), "{:?}", kinds(other));
+}
+
+/// The row menu's Flatten all instances is greyed for a layer without instances, and flattens every instance of it
+#[test]
+fn the_row_menu_flattens_all_instances_of_the_clicked_layer() {
+    let (mut h, source) = harness();
+    let row = h.get_by_label("Masked fill").rect();
+    right_click(&mut h, row.center());
+    assert!(h.get_by_label("Flatten all instances").accesskit_node().is_disabled(), "nothing to flatten without instances");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(SETTLE_FRAMES);
+
+    let instance = LayerId(id(execute(&mut h.state_mut().session, "layer.instance", &json!({"layer": source.0})).unwrap(), "layer"));
+    execute(&mut h.state_mut().session, "layer.rename", &json!({"layer": instance.0, "name": "Instance row"})).unwrap();
+    h.run_steps(4);
+    let row = h.get_by_label("Masked fill").rect();
+    right_click(&mut h, row.center());
+    crate::click_widget(&mut h, egui::Role::Button, "Flatten all instances");
+
+    let project = &h.state().session.doc.project;
+    assert!(matches!(project.layers[&instance].kind, LayerKind::Paint), "the instance is flattened");
+    assert!(matches!(project.layers[&source].kind, LayerKind::Fill(_)), "the clicked layer stays");
 }

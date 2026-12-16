@@ -128,6 +128,7 @@ fn the_eye_of_an_unselected_row_acts_on_its_own_layer_and_keeps_the_selection() 
 #[test]
 fn ctrl_a_over_the_layers_panel_selects_every_shown_row_but_not_the_layers_in_a_collapsed_folder() {
     let (mut h, [a, b, c, d]) = harness();
+    h.state_mut().ui.keymap.insert("ui.selectAllLayers".into(), "Ctrl+A".into());
     let session = &mut h.state_mut().session;
     let folder = LayerId(execute(session, "layer.add.group", &json!(null)).unwrap()["layer"].as_u64().unwrap());
     execute(session, "layer.move", &json!({"layers": [a.0, b.0], "above": folder.0, "inside": true})).unwrap();
@@ -154,6 +155,7 @@ fn ctrl_a_over_the_layers_panel_selects_every_shown_row_but_not_the_layers_in_a_
 #[test]
 fn ctrl_a_leaves_text_fields_and_other_panels_alone() {
     let (mut h, [_, _, c, d]) = harness();
+    h.state_mut().ui.keymap.insert("ui.selectAllLayers".into(), "Ctrl+A".into());
 
     // Pointer outside every panel: nothing is selected
     h.event(Event::PointerGone);

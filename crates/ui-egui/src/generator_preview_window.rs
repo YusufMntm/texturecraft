@@ -48,7 +48,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &Context) {
     let mut open = true;
     let beside =
         ctx.data(|data| data.get_temp::<Rect>(anchor_id())).map_or(ctx.content_rect().center(), |small| pos2(small.left() - BESIDE_GAP, small.center().y));
-    let window = crate::windows::window("generator_preview", tr(generator.kind.label()), &mut open).default_width(DEFAULT_WIDTH);
+    let window = crate::windows::window(ctx, "generator_preview", tr(generator.kind.label()), &mut open).default_width(DEFAULT_WIDTH);
     window.default_pos(beside).pivot(Align2::RIGHT_CENTER).show(ctx, |ui| {
         let side = ui.available_width().max(MIN_SIDE);
         let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::hover());

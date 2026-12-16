@@ -1,4 +1,4 @@
-//! Quick mask (Y enables, U edits, Ctrl+Shift+I inverts): a temporary texel mask per
+//! Quick mask (U edits, Y clears, I inverts): a temporary texel mask per
 //! texture set, painted with the normal brush while editing, that limits every paint stroke
 //! while enabled. Session state only: not saved and not in the undo history.
 
@@ -33,17 +33,19 @@ pub use quick_mask_stroke::QuickMaskStroke;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("viewport.quickMask", "Enable quick mask", ["Viewport"], Some("Y"), "{enabled?: bool} — toggles when omitted", always, enable),
+        cmd!("viewport.quickMask", "Enable quick mask", ["Viewport"], None, "{enabled?: bool} — toggles when omitted", always, enable),
         cmd!(
             "viewport.quickMask.edit",
             "Edit quick mask",
             ["Viewport"],
-            Some("U"),
+            None,
             "{editing?: bool} — toggles when omitted; needs the quick mask enabled",
             mask_enabled,
             edit
         ),
-        cmd!("viewport.quickMask.invert", "Invert quick mask", ["Viewport"], Some("Ctrl+Shift+I"), "{}", mask_enabled, invert),
+        cmd!("viewport.quickMask.toggleEdit", "Toggle quick mask editing", ["Viewport"], Some("U"), "{} — starts a mask if needed", always, toggle_edit),
+        cmd!("viewport.quickMask.clear", "Clear quick mask", ["Viewport"], Some("Y"), "{}", always, clear),
+        cmd!("viewport.quickMask.invert", "Invert quick mask", ["Viewport"], Some("I"), "{}", mask_enabled, invert),
     ]
 }
 
@@ -83,6 +85,19 @@ fn edit(session: &mut Session, params: &Value) -> Result<Value> {
     changed(session)
 }
 
+fn toggle_edit(session: &mut Session, _: &Value) -> Result<Value> {
+    session.quick_mask.enabled = true;
+    edit(session, &Value::Null)
+}
+
+fn clear(session: &mut Session, _: &Value) -> Result<Value> {
+    if session.quick_mask.editing {
+        session.cancel_stroke();
+    }
+    session.quick_mask = QuickMask { revision: session.quick_mask.revision, ..QuickMask::default() };
+    changed(session)
+}
+
 fn invert(session: &mut Session, _: &Value) -> Result<Value> {
     session.quick_mask.inverted = !session.quick_mask.inverted;
     changed(session)
@@ -119,24 +134,24 @@ impl Session {
         Some(QuickMaskStroke { alpha: &stroke.canvas.alpha, device: stroke.device.as_deref(), opacity: stroke.stroke.settings.opacity, erase: stroke.erase })
     }
 
-    /// RGBA8 overlay of texture set `ts` while editing the quick mask (`size²` stretched over
-    /// the set, display-encoded): the base color, tinted red where painting is blocked.
-    /// Includes the stroke in progress.
-    pub fn quick_mask_rgba(&self, ts: usize, size: u32) -> Option<Vec<u8>> {
+    /// RGBA8 overlay of texture set `ts` while editing the quick mask (at `extent`, width and
+    /// height, stretched over the set, display-encoded): the base color, tinted red where
+    /// painting is blocked. Includes the stroke in progress.
+    pub fn quick_mask_rgba(&self, ts: usize, extent: (u32, u32)) -> Option<Vec<u8>> {
         let cache = self.caches.get(ts)?;
         let (width, height) = cache.size;
-        let size = size.clamp(1, width.max(height));
+        let (columns, rows) = (extent.0.clamp(1, width.max(1)), extent.1.clamp(1, height.max(1)));
         let mask = self.quick_mask_image(ts, cache.size);
         let live = self.stroke.as_ref().filter(|s| s.ts == ts && s.target.is_none()).map(|s| (&s.canvas.alpha, s.stroke.settings.opacity, s.erase));
         let base = cache.composite.channels.get(&Channel::BaseColor);
         let srgb = srgb_lut();
         let inverted = self.quick_mask.inverted;
-        let mut out = vec![255u8; size as usize * size as usize * 4];
+        let mut out = vec![255u8; columns as usize * rows as usize * 4];
 
-        out.par_chunks_mut(size as usize * 4).enumerate().for_each(|(y, row)| {
-            let ty = (y as u64 * u64::from(height) / u64::from(size)) as u32;
+        out.par_chunks_mut(columns as usize * 4).enumerate().for_each(|(y, row)| {
+            let ty = (y as u64 * u64::from(height) / u64::from(rows)) as u32;
             for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let tx = (x as u64 * u64::from(width) / u64::from(size)) as u32;
+                let tx = (x as u64 * u64::from(width) / u64::from(columns)) as u32;
                 let mut coverage = from_u16(mask.get(tx, ty)[0]);
                 if let Some((alpha, opacity, erase)) = live {
                     let stroke_coverage = from_u16(alpha.get(tx, ty)[0]) * opacity;

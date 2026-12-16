@@ -1,9 +1,9 @@
 use texturecraft_compose::{DisplayKind, ImageRes};
-use texturecraft_core::DisplaySettings;
+use texturecraft_core::{DisplaySettings, HeightToNormalMethod};
 use texturecraft_geom::glam::{Quat, Vec3};
 use texturecraft_geom::{OrbitCamera, primitives};
 use texturecraft_render::headless::Headless;
-use texturecraft_render::renderer::TAA_SAMPLES;
+use texturecraft_render::renderer::{TAA_SAMPLES, ViewportHeight};
 use texturecraft_render::{BakeOverlay, BakeVisualization, CageGeometry, Frame, NeutralMaterial, Shade, ViewKind};
 
 /// The UI's key light (`viewport::shade`).
@@ -28,10 +28,12 @@ impl Img {
         let i = ((y * self.w + x) * 4) as usize;
         [self.px[i], self.px[i + 1], self.px[i + 2]]
     }
+
     fn luma(&self, x: u32, y: u32) -> f32 {
         let [r, g, b] = self.at(x, y);
         0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32
     }
+
     /// Mean luma over a rectangle.
     fn mean(&self, x0: u32, y0: u32, x1: u32, y1: u32) -> f32 {
         let mut sum = 0.0;
@@ -69,7 +71,10 @@ fn setup() -> Option<(Headless, Frame)> {
 }
 
 fn setup_with(create: impl FnOnce() -> Result<Headless, String>) -> Option<(Headless, Frame)> {
-    let mut h = test_renderer(create)?;
+    test_renderer(create).map(setup_scene)
+}
+
+fn setup_scene(mut h: Headless) -> (Headless, Frame) {
     let mesh = primitives::material_ball();
     h.renderer.set_mesh(&h.device, &h.queue, &mesh, MESH_ID);
     let dimensions = (TEST_TEXTURE_RESOLUTION, TEST_TEXTURE_RESOLUTION);
@@ -80,7 +85,7 @@ fn setup_with(create: impl FnOnce() -> Result<Headless, String>) -> Option<(Head
     cam.frame(lo, hi);
     let frame =
         Frame { view_id: 1, size: [480, 360], kind: ViewKind::Scene, camera: cam, shade: Shade::default(), visible: vec![true, true], overlay: Vec::new() };
-    Some((h, frame))
+    (h, frame)
 }
 
 fn render(h: &mut Headless, frame: &Frame, name: &str) -> Img {
@@ -90,6 +95,30 @@ fn render(h: &mut Headless, frame: &Frame, name: &str) -> Img {
         image::save_buffer(format!("{dir}/{name}.png"), &px, w, hgt, image::ColorType::Rgba8).expect("save snapshot");
     }
     Img { w, px }
+}
+
+fn render_with_heights(headless: &mut Headless, frame: &Frame, set_heights: &[ViewportHeight]) -> Img {
+    headless.renderer.submit_view_with_heights(&headless.device, &headless.queue, frame, set_heights);
+    let (w, height, px) = headless.renderer.read_view(&headless.device, &headless.queue, frame.view_id).expect("readback");
+
+    assert_eq!([w, height], frame.size);
+    Img { w, px }
+}
+
+#[test]
+fn a_resized_view_survives_a_discarded_presentation_frame() {
+    let Some((mut h, mut frame)) = setup() else { return };
+    frame.kind = ViewKind::Uv { ts: 0, zoom: 1.0, pan: [0.0; 2], rotation: 0.0 };
+    let original = h.render(&frame).unwrap();
+    frame.size = [137, 91];
+    let presentation = h.device.create_command_encoder(&Default::default());
+    h.renderer.submit_view(&h.device, &h.queue, &frame);
+    drop(presentation);
+    let displayed = h.render(&frame).unwrap();
+    assert_ne!((displayed.0, displayed.1), (original.0, original.1));
+    assert!(displayed.2.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+    frame.view_id += 1;
+    assert_eq!(displayed, h.render(&frame).unwrap());
 }
 
 fn shaded(frame: &Frame, f: impl FnOnce(&mut Shade)) -> Frame {
@@ -277,6 +306,92 @@ fn the_combined_normal_view_shows_the_shading_normal_unlit() {
     let b = render(&mut h, &shaded(&combined, |s| s.exposure_ev = 2.0), "normal_height_mesh_ev2");
     assert_ne!(a.px, base.px, "the view differs from the lit material");
     assert_eq!(a.px, b.px, "a data view ignores exposure");
+}
+
+#[test]
+fn each_3d_material_keeps_its_own_height_shading() {
+    let Some(gpu) = Headless::for_required_tests() else { return };
+    let (mut h, frame) = setup_scene(gpu);
+    let frame = shaded(&frame, |shade| {
+        shade.view_mode = 4;
+        shade.taa = false;
+    });
+
+    // The corners give the Sharp and Smooth kernels different slopes
+    upload_height(&mut h, |x, y| [if (x / 8 + y / 8) % 2 == 0 { 0.6 } else { -0.6 }, 0.0, 0.0, 0.0]);
+    let smooth = ViewportHeight { strength: 0.25, y_factor: 1.0, in_normal: true, method: HeightToNormalMethod::Smooth };
+    let replace = ViewportHeight { strength: 0.75, y_factor: 1.0, in_normal: false, method: HeightToNormalMethod::Sharp };
+    let heights = [smooth, replace];
+    let mut draw = |frame: &Frame, heights: [ViewportHeight; 2]| render_with_heights(&mut h, frame, &heights);
+    let first_selected = shaded(&frame, |shade| shade.height_strength = smooth.strength);
+    let other_selected = shaded(&frame, |shade| {
+        shade.height_in_normal = false;
+        shade.height_to_normal = HeightToNormalMethod::Sharp;
+        shade.height_strength = replace.strength;
+    });
+
+    let mixed = draw(&frame, heights);
+    assert_same(&mixed, &draw(&first_selected, heights), "the active material's fallback does not override the drawn sets");
+    assert_same(&mixed, &draw(&other_selected, heights), "changing the fallback does not change either drawn set");
+
+    // Compare each set's response while its neighbour keeps the same settings
+    let first_flat = draw(&frame, [ViewportHeight { in_normal: false, ..smooth }, replace]);
+    let second_raised = draw(&frame, [smooth, ViewportHeight { in_normal: true, ..replace }]);
+    let pixel_changed = |before: &[u8; 4], after: &[u8; 4]| before.iter().zip(after).any(|(before, after)| before.abs_diff(*after) > 1);
+    let mut changed_only = [false; 2];
+    for ((base, first), second) in mixed.px.as_chunks::<4>().0.iter().zip(first_flat.px.as_chunks::<4>().0).zip(second_raised.px.as_chunks::<4>().0) {
+        let first_changed = pixel_changed(base, first);
+        let second_changed = pixel_changed(base, second);
+        changed_only[0] |= first_changed && !second_changed;
+        changed_only[1] |= second_changed && !first_changed;
+    }
+
+    assert!(changed_only.into_iter().all(|changed| changed), "each material responds independently to its own mixing mode");
+
+    let hidden = Frame { visible: vec![false, true], ..frame.clone() };
+    let other_material = draw(&hidden, heights);
+    for settings in [
+        ViewportHeight { method: HeightToNormalMethod::Sharp, ..smooth },
+        ViewportHeight { strength: 0.05, ..smooth },
+        ViewportHeight { y_factor: 0.5, ..smooth },
+    ] {
+        // Restore the full view before editing so the height change alone must invalidate it
+        draw(&frame, heights);
+        let edited = draw(&frame, [settings, replace]);
+
+        assert!(mixed.px.iter().zip(&edited.px).any(|(before, after)| before.abs_diff(*after) > 1), "the height setting affects its set in an unchanged frame");
+        assert_same(&other_material, &draw(&hidden, [settings, replace]), "the other material keeps its normal");
+    }
+}
+
+#[test]
+fn a_height_edit_updates_the_shadow_on_the_other_material() {
+    let Some(gpu) = Headless::for_required_tests() else { return };
+    let (mut headless, frame) = setup_scene(gpu);
+    upload_height_to_sets(&mut headless, &[0], |_, _| [0.8, 0.0, 0.0, 0.0]);
+    let unshadowed = shaded(&frame, |shade| {
+        shade.light = LIGHT;
+        shade.taa = false;
+        shade.displacement = true;
+        shade.height_strength = 0.0;
+    });
+    let shadowed = shaded(&unshadowed, |shade| shade.shadows = true);
+    let flat = ViewportHeight { strength: 0.0, y_factor: 1.0, in_normal: false, method: HeightToNormalMethod::Sharp };
+    let raised = ViewportHeight { strength: 1.0, ..flat };
+
+    let flat_unshadowed = render_with_heights(&mut headless, &unshadowed, &[flat, flat]);
+    let flat_shadowed = render_with_heights(&mut headless, &shadowed, &[flat, flat]);
+    let raised_shadowed = render_with_heights(&mut headless, &shadowed, &[raised, flat]);
+    let raised_unshadowed = render_with_heights(&mut headless, &unshadowed, &[raised, flat]);
+
+    // On pixels unchanged by the geometry edit, only the shadow can cause the extra darkening
+    let pixels = |image: &Img, offset| image.px[offset..offset + 3].iter().map(|&channel| i32::from(channel)).sum::<i32>();
+    let shadow_grew = (0..flat_unshadowed.px.len()).step_by(4).any(|offset| {
+        let flat_lit = pixels(&flat_unshadowed, offset);
+        let raised_lit = pixels(&raised_unshadowed, offset);
+        (flat_lit - raised_lit).abs() <= 1 && pixels(&flat_shadowed, offset) - pixels(&raised_shadowed, offset) > 12
+    });
+    assert!(shadow_grew, "raising the ball changes its shadow on the unmoved pedestal");
 }
 
 #[test]
@@ -472,10 +587,10 @@ fn bake_neutral_material_shades_the_low_poly_in_its_settings() {
 fn bake_neutral_material_reads_the_bent_normal_in_the_tangent_frame() {
     let Some((mut h, frame)) = setup() else { return };
     let upload_bent = |h: &mut Headless, texel: [u8; 4]| {
-        let size = texturecraft_render::aux_size((256, 256));
-        let rgba = texel.repeat((size * size) as usize);
+        let extent = texturecraft_render::aux_extent((256, 256), 0);
+        let rgba = texel.repeat((extent.0 * extent.1) as usize);
         for ts in 0..2 {
-            h.renderer.upload_aux(&h.device, &h.queue, ts, size, &rgba);
+            h.renderer.upload_aux(&h.device, &h.queue, ts, extent, &rgba);
         }
     };
 
@@ -589,7 +704,7 @@ fn bake_visualization_draws_the_high_poly_and_the_cage() {
     );
 
     // Vertices the bake's rays miss turn red
-    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![1.0; high.positions.len()]);
+    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![1.0; high.positions.len()]).unwrap();
     let missed = only(&mut h, high_only, "bake_high_missed");
     let [red, green, blue] = missed.at(center.0, center.1).map(i32::from);
     assert!(red > blue + COLOR_LEAD && red > green + COLOR_LEAD, "missed vertices draw red: {:?}", [red, green, blue]);
@@ -618,10 +733,10 @@ fn bake_visualization_draws_the_high_poly_and_the_cage() {
     assert_same(&clear, &low_only, "a fully transparent cage leaves the ball as it is");
 
     // High-poly vertices another set owns are left out
-    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![-1.0; high.positions.len()]);
+    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![-1.0; high.positions.len()]).unwrap();
     let background = render(&mut h, &Frame { visible: vec![false, false], ..frame.clone() }, "bake_high_hidden_background");
     assert_same(&only(&mut h, high_only, "bake_high_other_set"), &background, "a high poly owned by other sets draws nothing");
-    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![0.0; high.positions.len()]);
+    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![0.0; high.positions.len()]).unwrap();
 
     // The missing seams draw over the low poly in their color
     h.renderer.set_missing_seams(&h.device, &h.queue, MESH_ID, &ball.wire_edges());
@@ -651,21 +766,56 @@ fn bake_visualization_draws_the_high_poly_and_the_cage() {
 }
 
 #[test]
+fn large_bake_preview_uploads_leave_staging_room_for_the_ui() {
+    let Some(mut gpu) = Headless::for_required_tests() else { return };
+    let allocated = || gpu.device.generate_allocator_report().map(|report| report.total_allocated_bytes);
+    if allocated().is_none() {
+        eprintln!("the adapter does not report GPU allocations");
+        return;
+    }
+
+    let staged = || {
+        let queued = allocated().unwrap();
+        let submission = gpu.queue.submit([]);
+        gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).unwrap();
+        queued.saturating_sub(allocated().unwrap())
+    };
+    staged();
+
+    // Both the indices and the later matching-error colors exceed a native staging window
+    let vertex_count = 3 * 750_000;
+    let mesh = texturecraft_geom::Mesh { positions: vec![Vec3::ZERO; vertex_count], indices: (0..vertex_count as u32).collect(), ..Default::default() };
+    gpu.renderer.set_bake_high(&gpu.device, &gpu.queue, Some(&mesh), 1).unwrap();
+    let geometry_staged = staged();
+    let missed = vec![1.0; vertex_count];
+    gpu.renderer.set_bake_high_missed(&gpu.queue, 1, &missed).unwrap();
+    let colors_staged = staged();
+
+    assert_eq!(geometry_staged, 0, "geometry left staging memory for the next UI frame");
+    assert_eq!(colors_staged, 0, "matching errors left staging memory for the next UI frame");
+}
+
+#[test]
 fn oversized_bake_high_poly_leaves_the_view_renderable() {
-    // The WebGPU default buffer limit (256 MiB) keeps the oversized mesh small enough to build
-    let Some((mut headless, frame)) = setup_with(|| Headless::for_tests_with_limits(|_| texturecraft_render::wgpu::Limits::default())) else { return };
+    // A small device limit exercises rejection without a large CPU allocation
+    const BUFFER_LIMIT: u64 = 8 << 20;
+    let Some((mut headless, frame)) = setup_with(|| {
+        Headless::for_tests_with_limits(|_| wgpu::Limits { max_buffer_size: BUFFER_LIMIT, max_storage_buffer_binding_size: BUFFER_LIMIT, ..Default::default() })
+    }) else {
+        return;
+    };
 
     let high = primitives::sphere(0.5, 16, 8);
     headless.renderer.set_bake_high(&headless.device, &headless.queue, Some(&high), 1).unwrap();
     let limit = headless.device.limits().max_buffer_size;
 
-    // The viewport vertex contains position, normal, tangent and UV: twelve f32 values
-    let vertex_count = limit as usize / (12 * std::mem::size_of::<f32>()) + 1;
+    // Even the positions alone exceed the buffer limit
+    let vertex_count = limit as usize / size_of::<Vec3>() + 1;
     let oversized = texturecraft_geom::Mesh { positions: vec![Vec3::ZERO; vertex_count], ..Default::default() };
     let error = headless.renderer.set_bake_high(&headless.device, &headless.queue, Some(&oversized), 2).unwrap_err();
     assert!(error.contains("GPU buffer limit"), "{error}");
 
-    headless.renderer.set_bake_high_missed(&headless.queue, 2, &[]);
+    headless.renderer.set_bake_high_missed(&headless.queue, 2, &[]).unwrap();
     let bake = BakeVisualization { high_poly: shown(BakeVisualization::default().high_poly), ..BakeVisualization::default() };
     let cleared = render(&mut headless, &shaded(&frame, |shade| shade.bake = Some(bake)), "bake_oversized_cleared");
     let background = render(&mut headless, &Frame { visible: vec![false, false], ..frame.clone() }, "bake_oversized_background");
@@ -916,7 +1066,16 @@ fn idle_accumulation_converges_then_stops() {
     let taa = shaded(&frame, |s| s.taa = true);
     let first = render(&mut h, &taa, "taa_first");
     assert_eq!(first.px, render(&mut h, &frame, "taa_off").px, "the first sample is the plain frame");
+
+    h.renderer.defer_temporal_samples(true);
+    render(&mut h, &taa, "taa_overview");
+    assert_eq!(render(&mut h, &taa, "taa_overview_idle").px, first.px, "an unchanged overview holds its sample");
+    let mut moved = taa.clone();
+    moved.camera.distance *= 1.2;
+    assert_ne!(render(&mut h, &moved, "taa_overview_zoom").px, first.px, "zoom still updates the overview");
     render(&mut h, &taa, "taa_first_again");
+
+    h.renderer.defer_temporal_samples(false);
     for _ in 1..TAA_SAMPLES {
         assert!(h.renderer.accumulating(1));
         render(&mut h, &taa, "taa_sample");
@@ -927,6 +1086,61 @@ fn idle_accumulation_converges_then_stops() {
     assert_eq!(render(&mut h, &taa, "taa_idle").px, last.px, "a converged view keeps its image");
     render(&mut h, &shaded(&taa, |s| s.env_rotation_deg = 30.0), "taa_changed");
     assert!(h.renderer.accumulating(1), "a change restarts accumulation");
+}
+
+fn solid_base_tiles(color: [u8; 4]) -> Vec<(usize, DisplayKind, u32, u32, Vec<u8>)> {
+    let side = texturecraft_texel::TILE;
+    let across = TEST_TEXTURE_RESOLUTION / side;
+    (0..across * across).map(|i| (0, DisplayKind::BaseColor, i % across, i / across, color.repeat((side * side) as usize))).collect()
+}
+
+#[test]
+fn partial_uploads_keep_stationary_overviews_and_update_views_that_move() {
+    let Some((mut h, frame)) = setup() else { return };
+    let scene = shaded(&frame, |s| s.view_mode = 1);
+    let uv = Frame { view_id: 2, kind: ViewKind::Uv { ts: 0, zoom: 1.0, pan: [0.0; 2], rotation: 0.0 }, ..scene.clone() };
+    let overview = render(&mut h, &scene, "overview_scene");
+    let uv_before = render(&mut h, &uv, "overview_uv");
+    let tiles = solid_base_tiles([240, 20, 10, 255]);
+
+    for band in tiles.chunks((TEST_TEXTURE_RESOLUTION / texturecraft_texel::TILE) as usize) {
+        h.renderer.upload_display_tiles(&h.device, &h.queue, band, 0, true);
+        assert_same(&render(&mut h, &scene, "staged_scene"), &overview, "partial uploads keep the stationary scene");
+    }
+    assert_same(&render(&mut h, &uv, "staged_uv"), &uv_before, "the stationary UV overview also holds");
+    let zoom = Frame { kind: ViewKind::Uv { ts: 0, zoom: 1.5, pan: [0.0; 2], rotation: 0.0 }, ..uv.clone() };
+    let zoomed = render(&mut h, &zoom, "staged_uv_zoom");
+    let fresh_zoom = Frame { view_id: 4, ..zoom };
+    assert!(zoomed.px != uv_before.px, "zooming updates the UV viewport");
+    assert_same(&zoomed, &render(&mut h, &fresh_zoom, "fresh_uv_zoom"), "the zoomed view draws the uploaded material");
+    let fresh_view = Frame { view_id: 3, ..scene.clone() };
+    let detail = render(&mut h, &fresh_view, "fresh_detail");
+    assert!(detail.px != overview.px, "the new material is visible in a fresh scene");
+
+    h.renderer.upload_display_tiles(&h.device, &h.queue, &[], 0, false);
+    assert_same(&render(&mut h, &scene, "published_detail"), &detail, "releasing the last batch publishes every band");
+
+    h.renderer.upload_display_tiles(&h.device, &h.queue, &tiles[..1], 0, true);
+    fill(&mut h, &[1], DisplayKind::BaseColor, &[10, 240, 20, 255]);
+    h.renderer.upload_display_tiles(&h.device, &h.queue, &tiles[1..2], 0, true);
+    assert!(render(&mut h, &scene, "edited_other_material").px != detail.px, "an independent edit interrupts the hold");
+}
+
+#[test]
+fn a_large_background_upload_shows_detail_before_the_last_batch() {
+    let Some((mut h, frame)) = setup() else { return };
+    let scene = Frame { size: [64, 64], ..shaded(&frame, |s| s.view_mode = 1) };
+    let overview = render(&mut h, &scene, "large_transfer_overview");
+    let tiles = solid_base_tiles([0, 110, 230, 255]);
+
+    // Model an unfinished 4K transfer using the smaller texture and present each batch as the UI does
+    let map_tiles = (4096 / texturecraft_texel::TILE).pow(2) as usize;
+    let showed_progress = (0..map_tiles / tiles.len()).any(|_| {
+        h.renderer.upload_display_tiles(&h.device, &h.queue, &tiles, 0, true);
+        render(&mut h, &scene, "large_transfer_progress").px != overview.px
+    });
+
+    assert!(showed_progress, "a large transfer exposes detail while it is still in progress");
 }
 
 // ---- Extra lobes (clear coat, sheen, anisotropy, subsurface scattering) -----------------------
@@ -1335,14 +1549,14 @@ fn widths(h: &Headless) -> Vec<Vec<u32>> {
 
 #[test]
 fn texture_sets_take_no_gpu_memory_until_painted() {
-    // A mesh with many materials (one texture set each) must not reserve full-size textures
-    // for every set up front: that ran a 4 GB GPU out of memory, and wgpu's handler aborted.
+    // Full-size placeholders for every material exhausted a 4 GB GPU
     let Some((mut h, _)) = setup() else { return };
     let sets: Vec<((u32, u32), usize)> = (0..40).map(|m| ((2048, 2048), m)).collect();
     h.renderer.set_texture_sets(&h.device, &h.queue, &sets, 40);
     assert!(widths(&h).iter().flatten().all(|w| *w == 1), "every display texture starts as a 1×1 placeholder");
-    assert!((0..40).all(|ts| h.renderer.aux_size(ts) == Some(1)), "so does every aux texture");
-    // A neutral tile changes nothing; the first painted one allocates that kind alone.
+    assert!((0..40).all(|ts| h.renderer.aux_extent(ts) == Some((1, 1))), "so does every aux texture");
+
+    // Only the first non-neutral tile needs storage for its map
     let kind = DisplayKind::BaseColor;
     let neutral = kind.default_texel().repeat(64 * 64);
     h.renderer.upload_tile(&h.device, &h.queue, 3, kind, 0, 0, &neutral);
@@ -1351,11 +1565,12 @@ fn texture_sets_take_no_gpu_memory_until_painted() {
     let w = widths(&h);
     assert_eq!(w[3][0], 2048, "the painted kind is full size");
     assert!(w[3][1..].iter().all(|w| *w == 1) && w[2].iter().all(|w| *w == 1), "nothing else was allocated");
-    // The aux texture is allocated by its first upload, at the set's aux size only.
-    h.renderer.upload_aux(&h.device, &h.queue, 3, 512, &[0; 512 * 512 * 4]);
-    assert_eq!(h.renderer.aux_size(3), Some(1), "a wrong aux size is ignored");
-    h.renderer.upload_aux(&h.device, &h.queue, 3, 2048, &[90; 2048 * 2048 * 4]);
-    assert_eq!(h.renderer.aux_size(3), Some(2048));
+
+    // Allocate the auxiliary texture at its own resolution on first use
+    h.renderer.upload_aux(&h.device, &h.queue, 3, (512, 512), &[0; 512 * 512 * 4]);
+    assert_eq!(h.renderer.aux_extent(3), Some((1, 1)), "a wrong aux size is ignored");
+    h.renderer.upload_aux(&h.device, &h.queue, 3, (2048, 2048), &[90; 2048 * 2048 * 4]);
+    assert_eq!(h.renderer.aux_extent(3), Some((2048, 2048)));
     assert!(h.renderer.take_memory_failures().is_empty());
 }
 

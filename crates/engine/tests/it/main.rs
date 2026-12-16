@@ -3,10 +3,12 @@
 
 mod add_mask_items;
 mod auto_rebake;
+mod autosaves;
 mod bake;
 mod bake_checks;
 mod bake_log;
 mod bake_out_of_date;
+mod bake_preview;
 mod bake_resolution;
 mod bake_settings;
 mod bake_tiles;
@@ -37,6 +39,7 @@ mod filter_support;
 mod filter_swap;
 mod filter_transform;
 mod filters;
+mod flatten_device;
 mod flatten_folder;
 mod folder_contents;
 mod frame_selection;
@@ -55,6 +58,7 @@ mod instances;
 mod ior_specular;
 mod layer_multi_select;
 mod layer_pick;
+mod mask_clipboard;
 mod mask_clone_smudge;
 mod mask_export;
 mod mask_fill_source;

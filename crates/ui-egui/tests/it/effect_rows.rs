@@ -128,6 +128,9 @@ fn alt_up_and_down_move_the_selected_effect() {
     harness.get_by_label("Effect A").click();
     harness.run_steps(3);
 
+    harness.state_mut().ui.keymap.insert("effect.moveUp".into(), "Alt+Up".into());
+    harness.state_mut().ui.keymap.insert("effect.moveDown".into(), "Alt+Down".into());
+    harness.run_steps(2);
     press(&mut harness, egui::Key::ArrowUp);
     assert_eq!(order(&harness), [b, a, c]);
     press(&mut harness, egui::Key::ArrowUp);

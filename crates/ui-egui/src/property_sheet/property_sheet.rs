@@ -13,6 +13,7 @@ pub(crate) struct PropertySheet<'u> {
     pub(crate) ui: &'u mut Ui,
     pub(super) tokens: Tokens,
     pub(super) id: Id,
+    pub(super) draft_scope: Option<u64>,
     pub(super) scope: Id,
     pub(super) band_scope: Id,
     pub(super) named: Vec<Id>,
@@ -48,6 +49,7 @@ impl<'u> PropertySheet<'u> {
         let mut sheet = PropertySheet {
             tokens: Tokens::get(ui.ctx()),
             id,
+            draft_scope: None,
             scope: id,
             band_scope: id,
             named: Vec::new(),

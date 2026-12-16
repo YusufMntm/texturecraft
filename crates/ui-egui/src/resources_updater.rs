@@ -194,7 +194,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     let (mut refresh, mut update_all) = (false, false);
     let mut request = None;
 
-    let shown = crate::windows::dialog(ctx, "resources_updater", tr("Resources Updater"), &mut window_open)
+    let shown = crate::windows::tool_dialog(ctx, "resources_updater", tr("Resources Updater"), &mut window_open)
         .default_size(egui::vec2(WINDOW_WIDTH_POINTS, LIST_HEIGHT_POINTS + WINDOW_CHROME_HEIGHT_POINTS))
         .show(ctx, |ui| {
             ui.label(format!("{} {}", tr("Project :"), app.session.doc.project.name));

@@ -408,15 +408,13 @@ fn enter_confirms_but_not_a_text_fields_enter() {
     // Ticked without a click, which would leave the box focused
     h.state_mut().ui.windows.project_config.as_mut().unwrap().reimport = true;
 
-    // Renaming a layer: Enter belongs to the text field
-    let layer = h.state().session.selected_layer().unwrap().0;
-    let name = h.state().session.doc.project.layers.values().find(|l| l.id.0 == layer).unwrap().name.clone();
-    h.state_mut().ui.rename = Some((layer, name));
+    // Typing the project's name: Enter belongs to the text field (the panels behind the window wait for it)
+    in_window(&h, Role::TextInput, "Project name").focus();
     h.run_steps(3);
     h.key_press(egui::Key::Enter);
     h.run_steps(3);
 
-    assert!(h.state().ui.rename.is_none(), "Enter ended the rename");
+    assert!(h.ctx.memory(|memory| memory.focused()).is_none(), "Enter ended the typing");
     assert!(window_is_open(&h), "and did not press OK");
     assert_eq!(h.state().session.mesh.triangle_count(), 2);
 

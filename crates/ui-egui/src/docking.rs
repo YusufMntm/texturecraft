@@ -215,9 +215,11 @@ pub fn validate(workspace: &Workspace) -> Result<(), String> {
     if layout.floating.iter().any(|window| window.contains(&Panel::Viewport)) {
         return Err("The viewport cannot float".into());
     }
+
     if workspace.hidden().iter().any(|(panel, _)| *panel == Panel::Viewport) {
         return Err("The viewport cannot be hidden".into());
     }
+
     let mut found = false;
     let mut nodes: Vec<&Node<Panel>> = layout.root.iter().collect();
     while let Some(node) = nodes.pop() {
@@ -230,6 +232,7 @@ pub fn validate(workspace: &Workspace) -> Result<(), String> {
                 if panels.len() != 1 {
                     return Err("The viewport cannot share a tab group".into());
                 }
+
                 found = true;
             }
             Node::Stack { entries, .. } if entries.iter().any(|entry| entry.panel == Panel::Viewport) => {
@@ -477,11 +480,9 @@ pub(crate) const HEADER_TITLE_LEFT: f32 = 12.0;
 /// Whether one of TextureCraft's own modal layers or the update dialogs hold the input, so the
 /// panels floated into windows of their own do not take it (`FrameInput::app_modal`).
 pub(crate) fn input_blocked(app: &TextureCraftApp, context: &egui::Context) -> bool {
-    let modal = context.memory(|memory| memory.top_modal_layer()).is_some();
+    let modal = crate::held_dialogs::HeldDialogs::input_layer(context, &app.ui.windows).is_some();
     #[cfg(not(target_arch = "wasm32"))]
     let modal = modal || crate::updates_ui::blocks_input(app);
-    #[cfg(target_arch = "wasm32")]
-    let _ = app;
     modal
 }
 
@@ -664,6 +665,7 @@ impl DockPanels<Panel> for Panels<'_> {
         if !panels.contains(&Panel::Viewport) {
             return None;
         }
+
         crate::rail_popup::remember_viewport(ui.ctx(), ui.max_rect());
         ui.painter().rect_filled(ui.max_rect(), 0.0, self.tokens.viewport);
         crate::viewport::central(self.app, ui);
@@ -698,12 +700,10 @@ mod tests {
         w.layout().panels().into_iter().copied().collect()
     }
 
-    /// What a floating panel's own window with a text field, focused when `typing`, hands on of `events`
     #[cfg(not(target_arch = "wasm32"))]
-    fn handed_on(typing: bool, events: &[egui::Event]) -> Vec<egui::Event> {
+    fn floating_context() -> (egui::Context, std::rc::Rc<std::cell::RefCell<Vec<egui::Event>>>) {
         use std::{cell::RefCell, rc::Rc};
 
-        let window = ViewportId::from_hash_of("floating panel");
         let context = egui::Context::default();
         context.set_embed_viewports(false);
 
@@ -717,6 +717,14 @@ mod tests {
             output.textures_delta.clear();
         });
 
+        (context, arriving)
+    }
+
+    /// What a floating panel's own window with a text field, focused when `typing`, hands on of `events`
+    #[cfg(not(target_arch = "wasm32"))]
+    fn handed_on(typing: bool, events: &[egui::Event]) -> Vec<egui::Event> {
+        let window = ViewportId::from_hash_of("floating panel");
+        let (context, arriving) = floating_context();
         let mut name = String::new();
         let mut handed_on = Vec::new();
         // The field takes the keyboard a pass before the keys arrive
@@ -749,6 +757,48 @@ mod tests {
         let keys = [key, Event::Text("b".into()), Event::Paste("pasted".into())];
         assert!(handed_on(true, &keys).is_empty(), "the field's keys are its own");
         assert_eq!(handed_on(false, &keys), keys, "with nothing focused they are the app's");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn select_all_in_a_floating_layers_panel_uses_the_hover_at_key_press() {
+        use egui::{Event, Key, Modifiers};
+
+        let (ctx, arriving) = floating_context();
+        crate::framework::install_headless(&ctx);
+        let window = ViewportId::from_hash_of("Layers");
+        let session = texturecraft_engine::sample_session(256, 64).unwrap();
+        let mut app = TextureCraftApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), session);
+        for _ in 0..3 {
+            app.run("layer.add.paint", serde_json::json!({}));
+        }
+        app.ui.keymap.insert("ui.selectAllLayers".into(), "Ctrl+A".into());
+        let visible = texturecraft_engine::layer_selection::stack_rows(&app.session.doc.project, 0, true);
+        let initial = app.session.selected_layers();
+        assert!(initial.len() < visible.len());
+
+        let frame = |app: &mut TextureCraftApp, events| {
+            *arriving.borrow_mut() = events;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut focused = Vec::new();
+                ui.ctx().show_viewport_immediate(window, egui::ViewportBuilder::default(), |ui, _| {
+                    crate::dock::layers(app, ui);
+                    note_focus(ui.ctx(), &mut focused);
+                });
+                let (events, held) = forwarded_events(ui.ctx(), window, &focused);
+                crate::menus::forwarded_shortcuts(app, ui.ctx(), events, held);
+            });
+            output.textures_delta.clear();
+        };
+        let select = |pressed| Event::Key { key: Key::A, physical_key: None, pressed, repeat: false, modifiers: Modifiers::COMMAND };
+        let hover = Event::PointerMoved(egui::pos2(60.0, 90.0));
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![Event::PointerGone, select(true), select(false)]);
+        frame(&mut app, vec![hover.clone()]);
+        assert_eq!(app.session.selected_layers(), initial, "moving over Layers must not replay an old shortcut");
+
+        frame(&mut app, vec![hover, select(true), select(false)]);
+        assert_eq!(app.session.selected_layers().len(), visible.len());
     }
 
     #[test]

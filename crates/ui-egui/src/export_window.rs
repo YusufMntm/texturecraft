@@ -27,6 +27,9 @@ use map_row::MapRow;
 use page_place::PagePlace;
 use tree_file::TreeFile;
 
+/// The Export textures window's id: its place, and the layer that holds the input while it shows
+pub(crate) const DIALOG_ID: &str = "export_textures";
+
 /// The reference window's size; a smaller screen gets a smaller window
 const REFERENCE_WINDOW_SIZE_POINTS: egui::Vec2 = egui::vec2(1100.0, 740.0);
 /// Space kept free around the content on a small screen: the title bar, the frame and a gap
@@ -947,7 +950,13 @@ fn output_directory(app: &mut TextureCraftApp, ui: &mut Ui, place: PagePlace, y:
     if path.clicked() || browse.clicked() {
         app.ask_file(FileDialog::folder().directory(dir), Bound::App, |app, paths| {
             if let Some(directory) = paths.first() {
-                app.ui.export.dir = directory.display().to_string();
+                let export = &mut app.ui.export;
+                export.dir = directory.display().to_string();
+
+                // The folder picker commits the destination even if the export options are cancelled
+                if let Some(before) = export.opened_with.as_mut() {
+                    before.dir.clone_from(&export.dir);
+                }
             }
         });
     }
@@ -1922,8 +1931,8 @@ pub fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     let chrome = vec2(frame.total_margin().sum().x, title_frame.total_margin().sum().y + title_height);
     let window_size =
         (REFERENCE_WINDOW_SIZE_POINTS + chrome).min(ctx.content_rect().size() - vec2(WINDOW_VIEWPORT_MARGIN_POINTS, WINDOW_VIEWPORT_MARGIN_POINTS));
-    let dialog =
-        crate::windows::dialog(ctx, "export_textures", tr("Export textures"), &mut open).title_frame(title_frame).frame(frame).default_size(window_size);
+    let dialog = crate::windows::dialog(ctx, DIALOG_ID, tr("Export textures"), &mut open)
+        .configure(|window| window.title_frame(title_frame).frame(frame).default_size(window_size));
     dialog.show(ctx, |ui| {
         // Nothing to export without a project
         if !app.session.project_open {

@@ -266,7 +266,7 @@ impl PropertySheet<'_> {
             let text = hex(shown);
             self.ui.painter().text(pos2(digits.left(), digits.center().y), Align2::LEFT_CENTER, text.as_str(), semibold(TEXT_SIZE), tokens.text);
             if response.clicked() {
-                self.keep_typing(text_id, ValueTextDraft { original: text.clone(), text, editor: TextEditState::default() });
+                self.keep_typing(text_id, ValueTextDraft { original: text.clone(), text, edited: false, editor: TextEditState::default() });
                 self.ui.memory_mut(|memory| memory.request_focus(text_id));
             }
 

@@ -666,6 +666,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn warp_keys_change_the_live_handles_and_respect_the_current_projection() {
+        let (mut harness, _) = fill_app("warp");
+        let initial = harness.state().ui.warp_toolbar;
+        harness.key_press(egui::Key::E);
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.warp_toolbar.mode, GizmoMode::Rotate);
+        assert!(gizmo(&harness).tools.is_some_and(|tools| tools.mode == GizmoMode::Rotate));
+        harness.key_press(egui::Key::Plus);
+        harness.key_press(egui::Key::T);
+        harness.run_steps(2);
+        let changed = harness.state().ui.warp_toolbar;
+        assert!(changed.manipulator_size > initial.manipulator_size);
+        assert_ne!(changed.space, initial.space);
+        harness.key_press(egui::Key::Q);
+        harness.run_steps(2);
+        assert!(!harness.state().session.doc.project.display.projection_gizmos);
+        let (mut planar, _) = fill_app("planar");
+        planar.key_press(egui::Key::E);
+        planar.run_steps(2);
+        assert_eq!(planar.state().ui.warp_toolbar.mode, initial.mode);
+    }
+
+    #[test]
     fn a_warp_corner_follows_the_pointer_on_the_frame_plane() {
         let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (mut harness, layer) = fill_app("warp");

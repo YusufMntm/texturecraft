@@ -89,6 +89,20 @@ fn drag(harness: &mut Harness<'_, TextureCraftApp>, button: PointerButton, from:
 }
 
 #[test]
+fn a_modified_context_shortcut_opens_the_popup() {
+    let mut h = harness();
+    h.state_mut().ui.keymap.insert("mouse.context".into(), "Shift+LMB".into());
+    let pos = view_center(&h);
+    h.hover_at(pos);
+    h.event(Event::ModifiersChanged(Modifiers::SHIFT));
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT });
+        h.run_steps(SETTLE_FRAMES);
+    }
+    assert!(is_open(&h));
+}
+
+#[test]
 fn a_right_click_opens_the_popup_at_the_cursor_in_both_views() {
     let mut harness = harness();
     let center = view_center(&harness);
@@ -150,6 +164,31 @@ fn escape_closes_it() {
     harness.key_press(Key::Escape);
     harness.run_steps(2);
     assert_eq!(harness.state().properties_popup, None);
+}
+
+#[test]
+fn the_viewport_popup_waits_while_about_is_open() {
+    let mut h = harness();
+    let center = view_center(&h);
+    click(&mut h, PointerButton::Secondary, center);
+    let popup = h.ctx.memory(|memory| memory.area_rect(properties_popup::area_id())).unwrap();
+    let has_popup_slider = |h: &Harness<'_, TextureCraftApp>| h.query_all_by_role_and_label(Role::Slider, "Size").any(|node| popup.contains_rect(node.rect()));
+    assert!(has_popup_slider(&h));
+
+    // The native menu can invoke About without sending a pointer press to the viewport
+    let ctx = h.ctx.clone();
+    texturecraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "ui.about");
+    h.run_steps(1);
+
+    assert!(!has_popup_slider(&h), "the popup is hidden from the first dialog frame");
+    h.run_steps(SETTLE_FRAMES);
+    assert!(h.query_by_role_and_label(Role::Window, "About TextureCraft").is_some());
+    assert!(!has_popup_slider(&h), "the popup stays hidden while About owns input");
+
+    h.state_mut().ui.windows.about = false;
+    h.run_steps(SETTLE_FRAMES);
+
+    assert!(has_popup_slider(&h), "the popup is usable again after About closes");
 }
 
 #[test]

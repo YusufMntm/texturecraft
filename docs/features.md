@@ -32,7 +32,7 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
 - **Text** in any installed font (or the built-in ones), shaped for every script with kerning and
   ligatures, one or more lines: stamp it with the brush as its alpha, or place it as a decal in the
   tool's base color (Properties › Alpha › Text).
-- **Quick mask** (Y): paint a temporary mask (U to edit, Ctrl+Shift+I to invert) that protects
+- **Quick mask** (U to edit, I to invert, Y to clear) protects
   everything outside it while you paint.
 - **Every channel at once:** base color, metallic, roughness, height, normal, emissive, opacity,
   ambient occlusion and specular level, plus clear coat, sheen, anisotropy, subsurface scattering
@@ -48,26 +48,34 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
   one layer alone in the 3D and 2D views, optionally without its mask (Alt+Shift+click, or
   **Solo layer without its mask**), to judge a material hidden behind a mask. It is only a view:
   the document, the undo history, saving, exporting and baking never see it.
-- **Pick a layer on the model:** hold R over the 3D view, with any tool: a label at the pointer
-  names the top layer laying something down there (the shown channel in a single-channel view)
-  and how many more. Click: one layer there is selected; several open a list at the pointer with
-  each one's thumbnail, name and the channels it changes there, to pick from (Up/Down, Enter, Esc
-  work too). Closed folders holding the picked layer open and its row scrolls into view.
-- **Flatten folder:** a folder's right-click menu (or Ctrl+M) adds a fill layer holding the
+- **Pick a layer on the model.** In **Edit → Settings → Shortcuts**, assign a key to
+  **Hold and click to pick a layer**. This action has no default key. Hold your key over
+  the 3D view with any tool to see the top layer contributing at the pointer and how
+  many other layers contribute. In a single-channel view, only that channel counts.
+  Click to select the only layer or choose from a list with thumbnails, names and
+  affected channels. Use Up/Down and Enter to choose, or Esc to cancel. The Layers
+  panel opens any folders containing the chosen layer and scrolls to its row.
+- **Flatten folder:** a folder's right-click menu adds a fill layer holding the
   folder's result as one image per channel, with the folder's mask painted into the new layer's
   mask; the folder is kept and hidden. Layers that blend over the layers below the folder are baked
-  as they look over them at that moment. Flattening is refused for a texture set with several UV
+  as they look over them at that moment, also inside a hidden folder (as when it is shown).
+  Flattening is refused for a texture set with several UV
   tiles, when an outside layer reads one of the folder's anchor points, or when the resulting
   values cannot be reproduced within the generated images' value ranges.
+- **Flatten all instances** (right-click a layer that has instances) flattens every instance of
+  it, in every texture set, in one undo step; the layer itself stays as it is.
+- **Copy mask** and **Paste mask**, in the mask menus, put one layer's
+  mask, painted pixels included, on another layer in any texture set, replacing its own mask.
+  **Add bitmap mask** is also in the layer's right-click menu.
 - **Effect rows:** a generator is named after its kind; the cross removes an effect; the menu's
-  Move up / down / to top / to bottom and Alt+Up / Alt+Down reorder its stack.
+  Move up / down / to top / to bottom reorder its stack.
 - **Smart materials from the Layers panel:** the toolbar's button opens a picker of the built-in
   and saved smart materials.
 - **Height combination masks** (Add mask menus) also set the layer's height to blend Normal.
   On an instance, the mask belongs to the instance and the height blend follows the shared content.
 - **Several layers at once:** Shift+click a layer to select the rows from the last clicked one,
-  Ctrl+click (Cmd+click on macOS) to add or take out one layer, Ctrl+A (Cmd+A) with the pointer
-  over the Layers panel to select every shown row (folder rows and the layers of open folders).
+  Ctrl+click (Cmd+click on macOS) to add or take out one layer. To select every shown row,
+  assign a shortcut in Settings and use it over the Layers panel.
   The eye of a row always acts on that layer only. Delete, the trash button, duplicate
   (Ctrl+D), group (Ctrl+G: the new folder takes the place and folder of the topmost selected layer; copies go in one block above it), the row menu and drag-and-drop then act on every selected layer, each
   as one undo step.
@@ -270,7 +278,7 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
   traced on the GPU
   (compute shaders, about 25× the CPU tracer, desktop and WebGPU) or on the CPU.
 - View any channel, any baked mesh map, or a UV checker; Alt+drag to orbit (Alt+Shift+drag in 90°
-  steps), middle-drag to pan, wheel to zoom, F to show the entire mesh, Shift+F to frame the active
+  steps on Windows and Linux), Ctrl+Alt+left drag to pan (Command+Option+left on Mac), wheel to zoom, F to show the entire mesh. Frame Selection frames the active
   texture set (a floor plane or other helper geometry stays out of the view and the orbit pivot),
   M / C / B to cycle views (C and Shift+C also visit Normal+height+mesh). The view picker groups
   the modes under *Lighting*, *Single channel* and *Mesh maps*; *Other...* opens a search of the
@@ -284,7 +292,9 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
   with opacity and blur in percent, an environment alignment to the world or the camera and a
   shadow quality and opacity; Settings > General > Background color sets the plain
   background (top and bottom color) that shows at environment opacity 0.
-- **2D view navigation** uses the camera mouse bindings: Alt+left drag turns the view freely (the U/V gizmo turns with it) and Alt+Shift+left snaps the turn to 90° steps, Alt+right drag zooms, Alt+middle drag and Ctrl+Alt+left drag pan 1:1, the wheel zooms toward the cursor, and F resets pan, zoom and rotation (it frames tile 1001 in a UV tile set). The zoom reaches about ×220 in and about 2 px per tile out. Plain middle drag and a double click (reset) stay as extras.
+- **2D view navigation** follows the [platform camera bindings](keyboard-shortcuts.md).
+  The wheel zooms toward the cursor. F resets pan, zoom and rotation and frames tile 1001
+  in a UV tile set. The zoom reaches about ×220 in and about 2 px per tile out.
 - **Perspective (F5) or orthographic (F6)** projection, and **front, back, left, right, top and
   bottom views** that frame the mesh (Viewport menu; bind your own keys in Settings).
 - **3D and UV wireframes** that show the mesh's own polygons: quads and n-gons from OBJ, FBX,

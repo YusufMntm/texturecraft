@@ -5,5 +5,6 @@ use egui::text_edit::TextEditState;
 pub(super) struct ValueTextDraft {
     pub(super) text: String,
     pub(super) original: String,
+    pub(super) edited: bool,
     pub(super) editor: TextEditState,
 }

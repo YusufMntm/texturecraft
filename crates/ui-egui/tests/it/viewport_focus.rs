@@ -142,6 +142,11 @@ fn shortcuts_run_with_a_view_focused() {
 
         h.hover_at(row);
         h.run_steps(1);
+        let selected = h.state().session.selected_layers();
+        press(&mut h, Modifiers::COMMAND, Key::A);
+        assert_eq!(h.state().session.selected_layers(), selected, "Select all layers has no default shortcut");
+        h.state_mut().ui.keymap.insert("ui.selectAllLayers".into(), "Ctrl+A".into());
+        h.run_steps(2);
         press(&mut h, Modifiers::COMMAND, Key::A);
         let session = &h.state().session;
         let every_row = texturecraft_engine::layer_selection::stack_rows(&session.doc.project, 0, true);
@@ -178,6 +183,23 @@ fn the_path_keys_work_with_the_view_focused() {
 }
 
 #[test]
+fn path_keys_wait_behind_a_dialog() {
+    let mut session = sample();
+    execute(&mut session, "layer.add.paint", &json!(null)).unwrap();
+    execute(&mut session, "tool.select", &json!({"tool": "path"})).unwrap();
+    execute(&mut session, "tool.path", &json!({"uvPoints": [[0.2, 0.5], [0.5, 0.5], [0.8, 0.5]], "commit": false})).unwrap();
+    let mut h = harness(session, ViewLayout::Only2D);
+    focus(&mut h, view_2d_id());
+    h.state_mut().ui.windows.about = true;
+    h.run_steps(3);
+
+    for key in [Key::Backspace, Key::Enter] {
+        press(&mut h, Modifiers::NONE, key);
+        assert_eq!(h.state().session.tool.path.points.len(), 3, "{key:?} leaves the path untouched behind About");
+    }
+}
+
+#[test]
 fn held_keys_work_with_the_view_focused() {
     let mut session = sample();
     let mut png = Vec::new();
@@ -194,6 +216,21 @@ fn held_keys_work_with_the_view_focused() {
     assert_ne!(scale(&h), before, "S + right drag scales the stencil");
     assert_eq!(h.state().session.camera.yaw, yaw, "instead of turning the camera");
     assert_eq!(focused(&h), Some(view_3d_id()));
+
+    let previous = scale(&h);
+    h.state_mut().ui.keymap.insert("ui.hold.stencil".into(), "K".into());
+    hold_and_right_drag(&mut h, Key::S);
+    assert_eq!(scale(&h), previous, "the old key is released");
+    hold_and_right_drag(&mut h, Key::K);
+    assert_ne!(scale(&h), previous, "the new key acts on the stencil");
+
+    let previous = scale(&h);
+    let rotation = h.state().session.tool.stencil.as_ref().unwrap().rotation;
+    h.state_mut().ui.keymap.insert("mouse.stencil.scale".into(), String::new());
+    h.state_mut().ui.keymap.insert("mouse.stencil.snap".into(), "K+RMB".into());
+    hold_and_right_drag(&mut h, Key::K);
+    assert_eq!(scale(&h), previous);
+    assert_ne!(h.state().session.tool.stencil.as_ref().unwrap().rotation, rotation, "snap uses its new button");
 }
 
 fn hold_and_right_drag(h: &mut AppHarness, key: Key) {
@@ -217,12 +254,31 @@ fn hold_and_right_drag(h: &mut AppHarness, key: Key) {
 #[test]
 fn escape_and_enter_answer_a_question_with_a_view_focused() {
     for (key, reset) in [(Key::Escape, false), (Key::Enter, true)] {
+        // The question opens over the focused view, which takes no focus while it waits
         let mut h = harness(sample(), ViewLayout::Only3D);
+        focus(&mut h, view_3d_id());
         h.state_mut().ui.windows.confirm_reset_ui = true;
         h.run_steps(3);
-        focus(&mut h, view_3d_id());
         press(&mut h, Modifiers::NONE, key);
         assert!(!h.state().ui.windows.confirm_reset_ui, "{key:?} answers the question");
         assert_eq!(h.state().ui.layout == ViewLayout::Split, reset, "only Enter resets the layout");
     }
+}
+
+#[test]
+fn a_viewport_button_can_share_an_application_action_with_a_key() {
+    let mut h = harness(sample(), ViewLayout::Only3D);
+    h.state_mut().ui.keymap.insert("ui.hideUi".into(), "F7\nShift+LMB".into());
+    h.run_steps(3);
+    focus(&mut h, view_3d_id());
+    let pos = h.state().viewport_rect.center();
+    h.hover_at(pos);
+    h.run_steps(2);
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT });
+        h.run_steps(2);
+    }
+    assert!(hidden(&h), "the pointer press runs the command once");
+    press(&mut h, Modifiers::NONE, Key::F7);
+    assert!(!hidden(&h), "the keyboard alternative is still bound");
 }

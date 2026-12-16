@@ -37,7 +37,13 @@ impl Dispatcher {
     /// The commands this frame's key presses and clipboard events run, in press order, with
     /// `accept` deciding each hit before its event is removed. A declined hit is left out and its
     /// event, with any text it typed, stays in egui's input in its place.
-    pub(crate) fn dispatch_filtered(&mut self, input: &mut InputState, keymap: &Keymap, mut accept: impl FnMut(&Hit) -> bool) -> Vec<Hit> {
+    pub(crate) fn dispatch_filtered(
+        &mut self,
+        input: &mut InputState,
+        keymap: &Keymap,
+        mouse: &[(usize, &'static str)],
+        mut accept: impl FnMut(&Hit) -> bool,
+    ) -> Vec<String> {
         let platform = keymap.platform();
         let now = input.time;
         let frame_mods = Mods::from_egui(&input.modifiers, platform);
@@ -51,9 +57,18 @@ impl Dispatcher {
         let mut caused_taken: Vec<Option<bool>> = vec![None; events.len()];
         let mut drop = vec![false; events.len()];
         let mut hits = Vec::new();
+        let mut mouse = mouse.iter().peekable();
+        let mut moves = 0;
         let mut kept = Vec::with_capacity(events.len());
         for (i, event) in events.into_iter().enumerate() {
             match &event {
+                // A consumed button becomes a move at the original position in the event stream
+                Event::PointerMoved(_) => {
+                    if let Some((_, id)) = mouse.next_if(|(index, _)| *index == moves) {
+                        hits.push((*id).to_owned());
+                    }
+                    moves += 1;
+                }
                 Event::Key { pressed: true, repeat, .. } => {
                     let key = key_input(&event, platform, input);
                     if self.layout.resolve(&key).is_some() {
@@ -63,7 +78,7 @@ impl Dispatcher {
                             caused_taken[j] = Some(hit.is_some());
                         }
                         if let Some(hit) = hit {
-                            hits.push(hit);
+                            hits.push(hit.command.id);
                             if let Some(j) = text_of[i].filter(|_| !(key.mods.cmd || key.mods.ctrl)) {
                                 drop[j] = true;
                             }
@@ -79,7 +94,7 @@ impl Dispatcher {
                         let (key, held) = clipboard_chord(&event, frame_mods);
                         let press = Press { input: &KeyInput::new(held).with_typed(key), repeat: false, now, active: &Active::NONE, outer: &[] };
                         if let Some(hit) = self.matcher.press(&self.layout, keymap, &press).filter(&mut accept) {
-                            hits.push(hit);
+                            hits.push(hit.command.id);
                             continue;
                         }
                     }
@@ -103,6 +118,7 @@ impl Dispatcher {
             if self.right_alt {
                 continue;
             }
+
             let Some(Event::Text(text)) = text.and_then(|j| events.get(j)) else { continue };
             if let Some(KeyInput { mods, physical: Some(physical), .. }) = KeyInput::from_egui(event, platform) {
                 self.layout.observe(physical, mods, text);
@@ -189,6 +205,7 @@ fn text_of_press(events: &[Event], text_first: bool) -> Vec<Option<usize>> {
         }
         return out;
     }
+
     let mut text_ahead = None;
     for (i, event) in events.iter().enumerate().rev() {
         match event {
@@ -234,8 +251,8 @@ mod tests {
         let mut input = InputState::default();
         input.events =
             vec![press(EguiKey::M, egui::Modifiers::NONE), Event::Text("m".into()), press(EguiKey::Q, egui::Modifiers::NONE), Event::Text("q".into())];
-        let hits = Dispatcher::default().dispatch_filtered(&mut input, &keymap(), |_| true);
-        assert_eq!(hits.iter().map(|hit| hit.command.id.as_str()).collect::<Vec<_>>(), ["tool.marquee"]);
+        let hits = Dispatcher::default().dispatch_filtered(&mut input, &keymap(), &[], |_| true);
+        assert_eq!(hits, ["tool.marquee"]);
         assert_eq!(input.events, [press(EguiKey::Q, egui::Modifiers::NONE), Event::Text("q".into())]);
     }
 
@@ -244,12 +261,12 @@ mod tests {
     fn a_clipboard_event_runs_its_chord_unless_declined() {
         let mut input = InputState::default();
         input.events = vec![Event::Copy];
-        let hits = Dispatcher::default().dispatch_filtered(&mut input, &keymap(), |_| true);
-        assert_eq!(hits.iter().map(|hit| hit.command.id.as_str()).collect::<Vec<_>>(), ["edit.copy"]);
+        let hits = Dispatcher::default().dispatch_filtered(&mut input, &keymap(), &[], |_| true);
+        assert_eq!(hits, ["edit.copy"]);
         assert!(input.events.is_empty());
 
         input.events = vec![Event::Copy];
-        assert!(Dispatcher::default().dispatch_filtered(&mut input, &keymap(), |_| false).is_empty());
+        assert!(Dispatcher::default().dispatch_filtered(&mut input, &keymap(), &[], |_| false).is_empty());
         assert_eq!(input.events, [Event::Copy]);
     }
 }

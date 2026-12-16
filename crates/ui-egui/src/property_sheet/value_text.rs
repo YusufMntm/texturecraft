@@ -6,7 +6,7 @@ use egui::text_edit::TextEditState;
 use super::value_text_draft::ValueTextDraft;
 use crate::theme::semibold;
 
-type ValueTextDrafts = egui::cache::FramePublisher<Id, Option<ValueTextDraft>>;
+type ValueTextDrafts = egui::cache::FramePublisher<Id, Option<(Option<u64>, ValueTextDraft)>>;
 
 /// A value drawn right-aligned at `right` in a `width` wide box centred on `center_y`, reading `shown`; typing may end in `suffix`; it answers as `label`'s value
 pub(super) struct ValueText<'a> {
@@ -22,21 +22,37 @@ pub(super) struct ValueText<'a> {
 const LINE_DROP: f32 = 9.0;
 
 impl super::PropertySheet<'_> {
+    /// Discard pending value edits when the sheet draws a different target
+    pub(crate) fn set_draft_scope(&mut self, scope: u64) {
+        self.draft_scope = Some(scope);
+    }
+
     /// Starts typing `text` into the field `field_id`, all of it selected so the first key replaces it
     pub(super) fn start_typing(&mut self, field_id: Id, text: String) {
         let mut editor = TextEditState::default();
         editor.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(&text)));
-        self.keep_typing(field_id, ValueTextDraft { original: text.clone(), text, editor });
+        self.keep_typing(field_id, ValueTextDraft { original: text.clone(), text, edited: false, editor });
         self.ui.memory_mut(|memory| memory.request_focus(field_id));
     }
 
     pub(super) fn typing_draft(&self, field_id: Id) -> Option<ValueTextDraft> {
-        self.ui.memory_mut(|memory| memory.caches.cache::<ValueTextDrafts>().get(&field_id).cloned().flatten())
+        self.ui.memory_mut(|memory| {
+            let drafts = memory.caches.cache::<ValueTextDrafts>();
+            let (scope, draft) = drafts.get(&field_id)?.as_ref()?;
+            if *scope == self.draft_scope {
+                return Some(draft.clone());
+            }
+
+            // Focus loss may otherwise commit the previous target's draft here
+            drafts.set(field_id, None);
+            memory.surrender_focus(field_id);
+            None
+        })
     }
 
     /// Keep the draft only while its field is drawn
     pub(super) fn keep_typing(&self, field_id: Id, draft: ValueTextDraft) {
-        self.ui.memory_mut(|memory| memory.caches.cache::<ValueTextDrafts>().set(field_id, Some(draft)));
+        self.ui.memory_mut(|memory| memory.caches.cache::<ValueTextDrafts>().set(field_id, Some((self.draft_scope, draft))));
     }
 
     /// Ends typing and reports whether the text still matches what the field opened with
@@ -80,6 +96,7 @@ impl super::PropertySheet<'_> {
 
         // Keep selection and undo history with the draft instead of egui's persistent widget data
         child.data_mut(|data| data.remove::<TextEditState>(field_id));
+        draft.edited |= output.response.response.changed();
         draft.editor = output.state;
         output.response.response
     }

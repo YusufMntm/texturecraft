@@ -15,6 +15,7 @@ use texturecraft_engine::formats::export::sanitize_file_stem;
 use texturecraft_engine::formats::mesh_import::MESH_EXTENSIONS;
 
 use crate::TextureCraftApp;
+use crate::held_dialogs::HeldDialogs;
 use crate::i18n::{tr, trf};
 
 /// What File › Open accepts: projects and meshes.
@@ -189,25 +190,12 @@ pub fn load(app: &mut TextureCraftApp, name: &str, bytes: Vec<u8>) {
     }
 }
 
-/// A file dropped on the window: images import as resources, anything else opens.
+/// A file dropped on the window. Loose desktop images go through Import Resources.
 pub fn dropped(app: &mut TextureCraftApp, ctx: &egui::Context, file: &egui::DroppedFileHandle) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = ctx;
-        let path = file.path();
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        let path = path.display().to_string();
-        if MATERIAL_EXTS.contains(&ext.as_str()) {
-            app.run("material.load", serde_json::json!({ "path": path }));
-        } else if IMAGE_EXTS.contains(&ext.as_str()) {
-            if let Some(r) = app.run("resource.import", serde_json::json!({ "path": path })) {
-                let name = r.get("name").and_then(|n| n.as_str()).unwrap_or_default().to_string();
-                app.ui.dock.focus(crate::docking::Panel::Assets);
-                app.toast(trf("Imported {name}", &[("name", &name)]), false);
-            }
-        } else {
-            crate::windows::open_path(app, &path);
-        }
+        dropped_paths(app, std::iter::once(file.path().to_path_buf()));
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -222,6 +210,75 @@ pub fn dropped(app: &mut TextureCraftApp, ctx: &egui::Context, file: &egui::Drop
             ctx.request_repaint();
         });
     }
+}
+
+/// The desktop import queue can accept images while either of its owning forms is open.
+pub(crate) fn accepts_drop(modal: Option<egui::LayerId>, path: &std::path::Path) -> bool {
+    modal.is_none_or(|layer| {
+        cfg!(not(target_arch = "wasm32"))
+            && [crate::windows::IMPORT_RESOURCES_DIALOG_ID, crate::windows::PROJECT_CONFIG_DIALOG_ID].into_iter().any(|id| HeldDialogs::layer(id) == layer)
+            && is_image_path(path)
+    })
+}
+
+fn is_image_path(path: &std::path::Path) -> bool {
+    path.extension().and_then(|extension| extension.to_str()).is_some_and(|extension| IMAGE_EXTS.iter().any(|image| extension.eq_ignore_ascii_case(image)))
+}
+
+pub(crate) fn dropped_files(app: &mut TextureCraftApp, ctx: &egui::Context, files: &[egui::DroppedFileHandle]) {
+    let modal = HeldDialogs::input_layer(ctx, &app.ui.windows);
+    let allowed_files = files.iter().filter(|file| accepts_drop(modal, file.path()));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let paths: Vec<_> = allowed_files.map(|file| file.path().to_path_buf()).collect();
+        if paths.is_empty() {
+            return;
+        }
+
+        // Images accepted by an open form join the resource queue without opening a PBR dialog
+        if modal.is_some() {
+            dropped_paths(app, paths);
+            return;
+        }
+
+        // Folders, archives and groups of named PBR maps get first choice of files
+        let pbr_indices = crate::pbr_import::dropped(app, &paths);
+        let loose_paths = paths.into_iter().enumerate().filter_map(|(index, path)| pbr_indices.binary_search(&index).is_err().then_some(path));
+        dropped_paths(app, loose_paths);
+    }
+    #[cfg(target_arch = "wasm32")]
+    for file in allowed_files {
+        dropped(app, ctx, file);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn dropped_paths(app: &mut TextureCraftApp, paths: impl IntoIterator<Item = std::path::PathBuf>) {
+    let queue_before_drop = app.ui.windows.import_resources.as_ref().map(|window| (window.opening_id, window.rows.len()));
+
+    let mut rejection_announced = false;
+    let mut images = Vec::new();
+
+    for path in paths {
+        if is_image_path(&path) {
+            images.push(path);
+            continue;
+        }
+
+        // A project file can replace the project that owns the queued images
+        crate::import_resources::queue_dropped_images(app, std::mem::take(&mut images), &mut rejection_announced);
+
+        let display_path = path.display().to_string();
+        let extension = path.extension().and_then(|extension| extension.to_str()).unwrap_or("");
+        if MATERIAL_EXTS.iter().any(|material| extension.eq_ignore_ascii_case(material)) {
+            app.run("material.load", serde_json::json!({ "path": display_path }));
+        } else {
+            crate::windows::open_path(app, &display_path);
+        }
+    }
+
+    crate::import_resources::queue_dropped_images(app, images, &mut rejection_announced);
+    crate::import_resources::announce_drop_additions(app, queue_before_drop);
 }
 
 /// The project's download / suggested file name.

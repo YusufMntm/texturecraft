@@ -8,6 +8,8 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use serde_json::json;
 use texturecraft_ui_egui::TextureCraftApp;
+use texturecraft_ui_egui::nav_buttons::{NavButton, NavView, button_rect};
+use texturecraft_ui_egui::zoom_axis::ZoomAxis;
 
 fn harness() -> Harness<'static, TextureCraftApp> {
     let session = texturecraft_engine::sample_session(256, 64).unwrap();
@@ -260,6 +262,20 @@ fn alt_drag_during_a_glide_is_not_overwritten_by_it() {
 
     // The glide ends at yaw 0 and pitch 0; the drag turned the camera away from the front by far more than a degree
     assert!(camera.yaw.abs() > 0.1, "the orbit stays: yaw {}", camera.yaw.to_degrees());
+}
+
+#[test]
+fn a_horizontal_zoom_button_drag_survives_a_camera_glide() {
+    let mut harness = slow_glide_harness();
+    harness.state_mut().ui.prefs.zoom_axis = ZoomAxis::Horizontal;
+    start_front_glide(&mut harness);
+    let distance = harness.state().session.camera.distance;
+    let zoom_button = button_rect(harness.state().viewport_rect, NavView::Scene, NavButton::Zoom).expect("the Zoom button is shown");
+
+    drag(&mut harness, zoom_button.center(), vec2(40.0, 0.0), Modifiers::NONE);
+    harness.run_steps(60);
+
+    assert!(harness.state().session.camera.distance < distance, "the glide must not undo the zoom");
 }
 
 #[test]

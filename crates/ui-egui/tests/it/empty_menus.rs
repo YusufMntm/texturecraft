@@ -45,7 +45,7 @@ fn shortcuts_list_opens_settings_on_the_shortcuts_page() {
     h.run_steps(4);
     assert!(h.state().ui.windows.settings);
     assert!(!h.state().ui.windows.shortcuts);
-    assert!(h.query_by_label("Mouse shortcuts").is_some());
+    assert!(h.query_by_label("MOUSE SHORTCUTS").is_some());
     assert!(h.query_by_label("General").is_some());
 }
 

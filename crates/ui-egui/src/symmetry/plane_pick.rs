@@ -54,7 +54,6 @@ pub(crate) fn input(app: &mut TextureCraftApp, ui: &Ui, response: &Response, rec
     );
 
     if response.clicked_by(PointerButton::Primary)
-        && !ui.input(|input| input.modifiers.alt)
         && let Some(pointer) = response.interact_pointer_pos()
     {
         let local = Vec2::new(pointer.x - rect.left(), pointer.y - rect.top());

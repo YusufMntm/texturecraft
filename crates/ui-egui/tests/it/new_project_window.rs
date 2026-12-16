@@ -79,14 +79,42 @@ fn create_keeps_the_mesh_buffer_for_retry_and_drops_it_after_success() {
     let color_map = dir.join("retry_basecolor.png");
     image::RgbaImage::new(4, 4).save(&color_map).unwrap();
     texturecraft_ui_egui::pbr_import::begin(h.state_mut(), serde_json::json!({"files": [color_map]}));
+    h.run_steps(3);
     assert!(h.state().pbr_import.is_some());
+    h.get_by_role_and_label(Role::Button, "Create").click();
+    h.run_steps(3);
+
+    assert!(h.state().ui.windows.new_project, "the retry waits while the PBR import is open");
+    assert!(buffer.upgrade().is_some());
+    let cancel = h.query_all_by_label("Cancel").find(|button| !button.accesskit_node().is_disabled()).expect("the PBR dialog can be canceled");
+    cancel.click();
+    h.run_steps(3);
+    assert!(h.state().pbr_import.is_none());
+
     h.get_by_role_and_label(Role::Button, "Create").click();
     h.run_steps(3);
 
     assert!(!h.state().ui.windows.new_project);
     assert!(buffer.upgrade().is_none());
-    assert!(h.state().pbr_import.is_none());
     assert_eq!(h.state().session.doc.project.name, "retry");
+}
+
+#[test]
+fn replacing_the_project_through_the_command_discards_a_pending_pbr_import() {
+    let dir = TempDir::new("new-project-pending-pbr");
+    let mut h = harness();
+    h.state_mut().ui.new_project.file = Some(mesh_file(&dir, TILE_1002_QUAD));
+    h.state_mut().ui.new_project.resolution = 128;
+    let params = create_command(&h.state().ui.new_project).unwrap();
+    let color_map = dir.join("pending_basecolor.png");
+    image::RgbaImage::new(4, 4).save(&color_map).unwrap();
+    texturecraft_ui_egui::pbr_import::begin(h.state_mut(), serde_json::json!({"files": [color_map]}));
+    assert!(h.state().pbr_import.is_some());
+
+    assert!(h.state_mut().run("file.new", params).is_some());
+
+    assert_eq!(h.state().session.doc.project.name, "tiles");
+    assert!(h.state().pbr_import.is_none(), "a replacement cannot keep the previous project's pending import");
 }
 
 fn disabled(h: &Harness<'_, TextureCraftApp>, role: Role, label: &str) -> bool {

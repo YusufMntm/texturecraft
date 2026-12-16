@@ -3,6 +3,7 @@
 use egui::{PointerButton, Pos2, Rect, Ui};
 
 use crate::TextureCraftApp;
+use crate::held_dialogs::HeldDialogs;
 use crate::property_sheet::SectionScope;
 use crate::state::Mode;
 use crate::theme::Tokens;
@@ -30,7 +31,7 @@ pub fn area_id() -> egui::Id {
     egui::Id::unique("properties_popup")
 }
 
-/// Opens the popup on a plain right click in a view; right drags and modified clicks keep their gestures
+/// Opens the popup for a routed context click while leaving drags to their gestures
 pub(crate) fn open_on_right_click(app: &mut TextureCraftApp, ui: &Ui, response: &egui::Response, view: Rect, gesture_key_held: bool) {
     let free = app.ui.mode == Mode::Painting
         && app.properties_popup.is_none()
@@ -39,7 +40,7 @@ pub(crate) fn open_on_right_click(app: &mut TextureCraftApp, ui: &Ui, response: 
         && !gesture_key_held
         && !crate::viewport::focus_picking(ui.ctx())
         && crate::generator_point_pick::armed(ui.ctx()).is_none()
-        && ui.input(|input| input.modifiers.is_none());
+        && ui.input(|input| app.bindings.mouse(crate::keymap::Mouse::Context, input.modifiers));
 
     if !free || !response.clicked_by(PointerButton::Secondary) {
         return;
@@ -50,14 +51,23 @@ pub(crate) fn open_on_right_click(app: &mut TextureCraftApp, ui: &Ui, response: 
     }
 }
 
-/// Draws the open popup and closes it on a press outside it (but not an eyedropper pick's) or when the app leaves Painting
+/// Draws the open popup when it owns input, with outside presses and mode changes closing it
 pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
+    if !app.session.project_open || app.properties_popup.is_none() {
+        return;
+    }
+
     let (any_down, pressed_at) = ctx.input(|input| (input.pointer.any_down(), input.pointer.press_origin().filter(|_| input.pointer.any_pressed())));
 
     match app.properties_popup {
         _ if app.ui.mode != Mode::Painting => app.properties_popup = None,
         Some(PropertiesPopup::Closing) if !any_down => app.properties_popup = None,
         Some(PropertiesPopup::Open { .. }) => {
+            // This foreground area sits outside the viewport's disabled Ui
+            if HeldDialogs::blocks_background_popup(ctx) {
+                return;
+            }
+
             let shown = ctx.memory(|memory| memory.area_rect(area_id()));
             let in_picker = |at: egui::Pos2| crate::color_picker::open_window(ctx).is_some_and(|picker| picker.contains(at));
             let outside = pressed_at.is_some_and(|at| shown.is_some_and(|rect| !rect.contains(at)) && !in_picker(at));
