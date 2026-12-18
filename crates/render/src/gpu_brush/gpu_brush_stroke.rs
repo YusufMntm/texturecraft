@@ -1,9 +1,10 @@
 use super::dab_batch::DabBatch;
 use super::{
-    Arc, BTreeMap, BrushInput, CHUNK, Dab, DeviceExt, GpuStencil, PROJECTION_READBACK_TILES, PROJECTION_TILE_BYTES, Parameters, ProjectedTiles, ROW_BYTES,
-    SpareAlpha, Stamp, SurfaceCovers, TILE, TILE_BYTES, TileDabs, TileImage, Tiles, UvStamp, Vec2, Visibility, buffer, buffer_copy, covered_tiles, extent,
-    footprint, storage, tile_copy,
+    Arc, BTreeMap, BrushInput, CHUNK, Dab, GpuStencil, PROJECTION_READBACK_TILES, PROJECTION_TILE_BYTES, Parameters, ProjectedTiles, ROW_BYTES, SpareAlpha,
+    Stamp, SurfaceCovers, TILE, TILE_BYTES, TileDabs, TileImage, Tiles, UvStamp, Vec2, Visibility, buffer, buffer_copy, covered_tiles, extent, footprint,
+    storage, tile_copy,
 };
+use crate::buffer_init::BufferInit as _;
 
 pub struct GpuBrushStroke {
     pub(super) input: BrushInput,
@@ -131,9 +132,11 @@ impl GpuBrushStroke {
             let center = stamp.center * size;
             let radius = stamp.radius * size.x;
             let (sin, cos) = stamp.angle.to_radians().sin_cos();
+            let clip = stamp.clip.unwrap_or([0, 0, self.input.uv.width, self.input.uv.height]).map(|v| v as f32);
             let dab = Dab {
                 center: [center.x, center.y, 0.0, radius],
-                normal: [0.0; 4],
+                // UV dabs reuse the normal's slots for tile bounds
+                normal: clip,
                 tangent: [cos, sin, 0.0, stamp.flow],
                 bitangent: [0.0, 0.0, 0.0, stamp.hardness],
                 seed: stamp.seed,
@@ -142,7 +145,9 @@ impl GpuBrushStroke {
                 to_source: [[0.0; 4]; 3],
             };
             let reach = Vec2::splat(radius * Stamp::PLANAR_RADIUS_SCALE);
-            let touched: Tiles = covered_tiles(center - reach, center + reach, size).collect();
+            let lower = (center - reach).max(Vec2::new(clip[0], clip[1]));
+            let upper = (center + reach).min(Vec2::new(clip[2], clip[3]));
+            let touched: Tiles = covered_tiles(lower, upper, size).collect();
             batch.push(dab, touched, stamp.source);
         }
 
@@ -183,7 +188,7 @@ impl GpuBrushStroke {
         let coordinates: Vec<_> = tiles.iter().collect();
         let (device, queue) = (&self.device.clone(), &self.queue.clone());
         crate::gpu_trace::scoped(device, "GPU brush dispatch", || {
-            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let uniform = device.buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tc_brush_parameters"),
                 contents: bytemuck::bytes_of(&params),
                 usage: wgpu::BufferUsages::UNIFORM,
@@ -285,6 +290,11 @@ impl GpuBrushStroke {
     }
 
     pub fn read_alpha(&self, tiles: &Tiles) -> Result<TileImage, String> {
+        self.read_alpha_batches(tiles, |_, _| {})
+    }
+
+    /// Hand each copied block to the document worker before reusing its transfer buffer.
+    pub fn read_alpha_batches(&self, tiles: &Tiles, mut copied: impl FnMut(&TileImage, &[(u32, u32)])) -> Result<TileImage, String> {
         self.validate_readback_tiles(tiles)?;
         let mut alpha = TileImage::new(self.input.uv.width, self.input.uv.height, 1);
         if tiles.is_empty() {
@@ -301,14 +311,9 @@ impl GpuBrushStroke {
             for (i, &(x, y)) in chunk.iter().enumerate() {
                 encoder.copy_texture_to_buffer(tile_copy(&self.alpha, x * TILE, y * TILE), buffer_copy(&read, i), extent(TILE, TILE));
             }
-            let index = queue.submit([encoder.finish()]);
+            queue.submit([encoder.finish()]);
             let slice = read.slice(..chunk.len() as u64 * TILE_BYTES);
-            let (send, receive) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |result| {
-                let _ = send.send(result);
-            });
-            device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None }).map_err(|e| e.to_string())?;
-            receive.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            crate::readback::map_read(device, &slice)?;
             {
                 let mapped = slice.get_mapped_range().map_err(|e| e.to_string())?;
                 for (bytes, &(x, y)) in mapped.as_chunks::<{ TILE_BYTES as usize }>().0.iter().zip(chunk) {
@@ -324,6 +329,7 @@ impl GpuBrushStroke {
                 }
             }
             read.unmap();
+            copied(&alpha, chunk);
         }
         Ok(alpha)
     }

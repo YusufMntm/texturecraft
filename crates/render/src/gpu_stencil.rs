@@ -1,11 +1,13 @@
 //! The screen-pinned image and camera shared by live painting and stroke readback.
 
+use crate::buffer_init::BufferInit as _;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::cached_pipelines::CachedPipelines as _;
 use bytemuck::{Pod, Zeroable};
 #[cfg(not(target_arch = "wasm32"))]
 use texturecraft_compose::{ImageRes, Stencil};
 #[cfg(not(target_arch = "wasm32"))]
 use texturecraft_geom::glam::{Mat4, Vec3};
-use wgpu::util::DeviceExt;
 
 mod placement;
 
@@ -33,7 +35,7 @@ const STENCIL_MASK: f32 = 2.0;
 
 impl GpuStencil {
     fn from_placement(device: &wgpu::Device, image: wgpu::TextureView, placement: Placement, colors: bool) -> Self {
-        let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniforms = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_stencil_placement"),
             contents: bytemuck::bytes_of(&placement),
             usage: wgpu::BufferUsages::UNIFORM,
@@ -145,7 +147,7 @@ pub(crate) fn readback_pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline 
     let source = concat!(include_str!("shaders/stencil_projection.wgsl"), "\n", include_str!("shaders/stencil_readback.wgsl"));
     let module =
         device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_projection_readback"), source: wgpu::ShaderSource::Wgsl(source.into()) });
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+    device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
         label: Some("tc_projection_readback"),
         layout: Some(&layout),
         module: &module,

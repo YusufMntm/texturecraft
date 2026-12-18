@@ -16,8 +16,11 @@
 
 pub mod bake_overlay;
 pub mod bake_visualization;
+pub mod buffer_init;
+mod cached_pipelines;
 pub mod cage_geometry;
 mod cage_gpu;
+mod compile_queue;
 pub mod displace;
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu_alpha;
@@ -34,6 +37,8 @@ pub mod gpu_flatten;
 mod gpu_image_source;
 pub mod gpu_memory;
 mod gpu_neighbourhood;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gpu_orm_export;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpu_preview;
 pub mod gpu_quick_mask;
@@ -65,6 +70,7 @@ pub mod trace;
 
 pub use bake_overlay::BakeOverlay;
 pub use bake_visualization::BakeVisualization;
+pub use buffer_init::BufferInit;
 pub use cage_geometry::CageGeometry;
 pub use neutral_material::NeutralMaterial;
 pub use overlay_quad::OverlayQuad;

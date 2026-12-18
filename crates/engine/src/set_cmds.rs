@@ -276,9 +276,13 @@ impl ResizeTask {
         progress.done.store(RESAMPLED_BASIS_POINTS, std::sync::atomic::Ordering::Relaxed);
         let resampled = Instant::now();
         let set = doc.project.texture_set(ts)?;
-        let cache = (crate::session::uv_layout(&old) == crate::session::uv_layout(set)).then(|| SetCache::new(&mesh, set)).transpose()?;
+        let cache = crate::session::same_uv_layout(&old, set).then(|| SetCache::new(&mesh, set)).transpose()?;
         let cache_built = Instant::now();
+
         if let Some(cache) = &cache {
+            if crate::log::gpu_diagnostics_enabled() && !replay.is_empty() {
+                log.performance(format!("GPU trace stroke history replay started for texture set {}", ts + 1));
+            }
             let replayed = replay.run(&mut doc.pixels, &mut doc.stroke_replays, &cache.gbuf, &scene, progress)?;
             if replayed > 0 {
                 log.performance(format!("Replayed {replayed} recorded paint strokes in {} ms", cache_built.elapsed().as_millis()));
@@ -295,6 +299,7 @@ impl ResizeTask {
         if let Some(reason) = fallback {
             log.performance(format!("GPU paint resize used CPU fallback: {reason}"));
         }
+
         log.performance(format!(
             "Resize of texture set {} from {} × {} to {} × {}: paint resampling {} ms (GPU {} images in {} ms including transfers), CPU UV cache {}",
             ts + 1,
@@ -307,6 +312,7 @@ impl ResizeTask {
             gpu_ms,
             if cache.is_some() { format!("{} ms", cache_built.duration_since(resampled).as_millis()) } else { "rebuilt on apply".into() }
         ));
+
         Ok(ResizeOutput { ts, resolution, height, doc, cache, log, project_id, from, brush: kept_brush })
     }
 }
@@ -720,7 +726,7 @@ mod tests {
         crate::execute(&mut s, "textureSet.channel.format", &json!({"ts": 1, "channel": "roughness", "format": "L8"})).unwrap();
         crate::execute(&mut s, "textureSet.channels", &json!({"ts": 1, "add": ["user7", "coatTangent"]})).unwrap();
         let settings =
-            json!({"ts": 1, "normalMixing": "replace", "aoMixing": "none", "heightToNormal": "sharp", "uvPadding": "2d", "description": "Ünïcode 説明"});
+            json!({"ts": 1, "normalMixing": "replace", "aoMixing": "none", "heightToNormal": "sharp", "uvPadding": "3d", "description": "Ünïcode 説明"});
         crate::execute(&mut s, "textureSet.settings", &settings).unwrap();
         let inspect = |s: &mut Session, ts: usize| crate::execute(s, "textureSet.inspect", &json!({"ts": ts})).unwrap();
         let (first, second) = (inspect(&mut s, 0), inspect(&mut s, 1));
@@ -806,16 +812,16 @@ mod tests {
         let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 512).unwrap();
         let mode = |s: &Session| crate::inspect::texture_set(s, 1)["uvPadding"].clone();
         let crosses_seams = |s: &Session| !s.caches[1].dilation.maps().crossed.is_empty();
-        assert_eq!((mode(&s), crosses_seams(&s)), (json!("3d"), true));
+        assert_eq!((mode(&s), crosses_seams(&s)), (json!("2d"), false), "new sets pad from island edges");
         s.update();
 
-        crate::execute(&mut s, "textureSet.settings", &json!({"ts": 1, "uvPadding": "2d"})).unwrap();
-        assert_eq!((mode(&s), crosses_seams(&s)), (json!("2d"), false));
+        crate::execute(&mut s, "textureSet.settings", &json!({"ts": 1, "uvPadding": "3d"})).unwrap();
+        assert_eq!((mode(&s), crosses_seams(&s)), (json!("3d"), true));
         assert!(!s.caches[1].dirty.is_empty(), "the set recomposites with its new padding");
         assert!(crate::execute(&mut s, "textureSet.settings", &json!({"uvPadding": "4d"})).is_err());
 
         crate::execute(&mut s, "edit.undo", &Value::Null).unwrap();
-        assert_eq!((mode(&s), crosses_seams(&s)), (json!("3d"), true));
+        assert_eq!((mode(&s), crosses_seams(&s)), (json!("2d"), false));
     }
 
     #[test]

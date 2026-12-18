@@ -1,12 +1,12 @@
 //! Smudge on the GPU brush: one measure, resolve and deposit per stamp (smudge.wgsl), the source
 //! and the carried values in 16-bit textures, a lane per symmetry copy.
 
+use crate::buffer_init::BufferInit as _;
 use std::collections::BTreeMap;
 
 use texturecraft_core::Channel;
 use texturecraft_paint::{SmudgeLane, SmudgeSource, StampSource};
 use texturecraft_texel::{TILE, TILE_AREA, TileImage};
-use wgpu::util::DeviceExt;
 
 use super::{CHUNK, Dab, GpuBrushStroke, ROW_BYTES, TILE_BYTES, Tiles, buffer, extent, storage, tile_copy};
 use crate::gpu_composite::{CarriedSlot, LiveCarried};
@@ -128,7 +128,7 @@ fn alpha_index(scalars: u32, color: bool, layer: u32) -> u32 {
 fn upload_coverage(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    uploads: &mut crate::gpu_memory::UploadBudget,
+    uploads: &mut crate::gpu_memory::StagingBudget,
     maps: &SourceMaps,
     layout: &[(Channel, bool, u32)],
     coverage: &[TileImage],
@@ -175,7 +175,7 @@ fn upload_source_with(
     layout: &[(Channel, bool, u32)],
     coverage: Option<&[TileImage]>,
 ) -> Result<SourceMaps, String> {
-    let mut uploads = crate::gpu_memory::UploadBudget::default();
+    let mut uploads = crate::gpu_memory::StagingBudget::default();
     let maps = source_maps_with(device, size, layout, coverage.is_some());
     if let Some(coverage) = coverage {
         upload_coverage(device, queue, &mut uploads, &maps, layout, coverage)?;
@@ -294,7 +294,7 @@ impl GpuBrushStroke {
 
         let mut params = self.params;
         params.flags[0] = self.dab_mode(uv);
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_brush_parameters"),
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM,
@@ -319,7 +319,7 @@ impl GpuBrushStroke {
             state[9] = lane;
             state[10] = dab.center[0].to_bits();
             state[11] = dab.center[1].to_bits();
-            let state = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let state = device.buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tc_smudge_stamp"),
                 contents: bytemuck::cast_slice(&state),
                 usage: wgpu::BufferUsages::STORAGE,
@@ -803,7 +803,16 @@ mod tests {
             } else {
                 let stamps: Vec<UvStamp> = centers
                     .iter()
-                    .map(|(center, source)| UvStamp { center: *center, radius: 0.04, angle: 0.0, flow: 0.9, hardness: 0.6, seed: 0, source: *source })
+                    .map(|(center, source)| UvStamp {
+                        clip: None,
+                        center: *center,
+                        radius: 0.04,
+                        angle: 0.0,
+                        flow: 0.9,
+                        hardness: 0.6,
+                        seed: 0,
+                        source: *source,
+                    })
                     .collect();
                 for batch in stamps.chunks(stamps.len() / 2 + 1) {
                     rasterize_uv(&mut cpu, &uv, shape, batch);
@@ -898,7 +907,7 @@ mod tests {
                 .flat_map(|center| {
                     sources.iter().map(move |source| {
                         let center = if *source == copy(-1.0) { Vec2::new(1.0 - center.x, center.y) } else { *center };
-                        UvStamp { center, radius: 0.05, angle: 0.0, flow: 0.9, hardness: 0.6, seed: 0, source: *source }
+                        UvStamp { clip: None, center, radius: 0.05, angle: 0.0, flow: 0.9, hardness: 0.6, seed: 0, source: *source }
                     })
                 })
                 .collect();

@@ -1,5 +1,6 @@
 //! GPU brush coverage and projection. Only finished stroke tiles return to the document.
 
+use crate::buffer_init::BufferInit as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -11,7 +12,6 @@ use texturecraft_geom::{
 };
 use texturecraft_paint::{BrushAlpha, BrushSettings, CloneSource, EyeDepth, SmudgeSource, Stamp, UvStamp};
 use texturecraft_texel::{TILE, TileImage};
-use wgpu::util::DeviceExt;
 
 use crate::gpu_stencil::{self, GpuStencil};
 
@@ -29,8 +29,12 @@ const IMAGE_ALPHA_KIND: u32 = 8;
 const PROJECTION_TILE_BYTES: u64 = (TILE * TILE) as u64 * size_of::<[f32; 4]>() as u64;
 const PROJECTION_READBACK_TILES: usize = 64;
 
+mod brush_compile;
+mod brush_compiles;
 mod brush_input;
 mod brush_pipeline;
+mod brush_pipeline_key;
+mod brush_shader;
 mod clone_source;
 mod dab;
 mod dab_batch;
@@ -40,9 +44,11 @@ mod pickup_source;
 mod smudge;
 mod visibility;
 
+pub(crate) use brush_compiles::BrushCompiles;
 pub use brush_input::BrushInput;
 pub(crate) use brush_pipeline::BrushPipeline;
 use brush_pipeline::SurfaceCovers;
+pub use brush_pipeline_key::BrushPipelineKey;
 use dab::Dab;
 pub use gpu_brush_stroke::GpuBrushStroke;
 use parameters::Parameters;
@@ -121,11 +127,7 @@ fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsag
 }
 
 fn storage<T: Pod>(device: &wgpu::Device, label: &str, data: &[T]) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some(label),
-        contents: bytemuck::cast_slice(data),
-        usage: wgpu::BufferUsages::STORAGE,
-    })
+    device.buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(data), usage: wgpu::BufferUsages::STORAGE })
 }
 
 fn tile_copy(texture: &wgpu::Texture, x: u32, y: u32) -> wgpu::TexelCopyTextureInfo<'_> {
@@ -145,6 +147,80 @@ mod tests {
     use crate::headless::Headless;
     use texturecraft_geom::{OrbitCamera, glam::Vec3, primitives};
     use texturecraft_paint::{RasterCtx, Shape, StampBlending, StrokeCanvas, rasterize, rasterize_uv};
+
+    #[test]
+    fn the_selected_brush_warms_and_a_cold_click_keeps_painting_on_the_gpu() {
+        use crate::compile_queue::Priority;
+        use std::{sync::mpsc, time::Duration};
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        if !crate::gpu_composite::GpuCompositor::supports(&gpu.device) || gpu.device.limits().max_storage_buffers_per_shader_stage < 7 {
+            return;
+        }
+
+        const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+        const POLL_INTERVAL: Duration = Duration::from_millis(5);
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let uv = Arc::new(UvGBuffer::new(&mesh, 0, 64, 64));
+        let bvh = Arc::new(Bvh::new(&mesh));
+        let input = |alpha| BrushInput {
+            mesh: mesh.clone(),
+            bvh: bvh.clone(),
+            uv: uv.clone(),
+            material: 0,
+            depth: None,
+            settings: BrushSettings { alpha, ..Default::default() },
+            alpha_image: None,
+            stencil: None,
+            limit: None,
+            clone: None,
+            smudge: None,
+        };
+        let key = |alpha| BrushPipelineKey::from_settings(&input(alpha).settings, false, uv.shared_surfaces, false);
+        gpu.renderer.set_asynchronous_compile(true);
+        let compiles = gpu.renderer.pipeline_compiles();
+        let queue = &compiles.device_pipelines().queue;
+        let mut workers = queue.occupy_workers();
+        let (release_speculation, queued_speculation) = mpsc::channel();
+        queue
+            .submit(Priority::Background, move || {
+                let _ = queued_speculation.recv_timeout(WAIT_TIMEOUT);
+            })
+            .unwrap();
+
+        assert!(!gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Round), true));
+        workers.pop().unwrap().send(()).unwrap();
+
+        // The single available lane must take the selected brush ahead of speculative work
+        let waiting_since = std::time::Instant::now();
+        while !gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Round), true) {
+            assert!(waiting_since.elapsed() < WAIT_TIMEOUT, "the worker prepared the selected brush before queued warmup");
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        release_speculation.send(()).unwrap();
+        for worker in workers {
+            worker.send(()).expect("the other compile workers stayed occupied");
+        }
+        let warm = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input(BrushAlpha::Round)).unwrap();
+        let round = warm.pipeline.clone();
+        drop(warm);
+
+        let workers = queue.occupy_workers();
+        assert!(!gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Square), true));
+        let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input(BrushAlpha::Square)).unwrap();
+        for worker in workers {
+            worker.send(()).expect("the stroke claimed its compile before any worker gate expired");
+        }
+        assert!(stroke.pipeline != round, "changing the tip selects a different kernel");
+
+        let dab = UvStamp { clip: None, center: Vec2::splat(0.5), radius: 0.2, angle: 0.0, flow: 0.5, hardness: 0.7, seed: 0, source: None };
+        let tiles = stroke.append_uv(&[dab]).unwrap();
+        assert!(stroke.read_alpha(&tiles).unwrap().get(32, 32)[0] > 0, "the first input painted on the GPU");
+        let square = stroke.pipeline.clone();
+        drop(stroke);
+        let next = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input(BrushAlpha::Square)).unwrap();
+        assert!(next.pipeline == square, "the next stroke reuses the selected compiled handle");
+    }
 
     #[test]
     fn gpu_projection_readback_matches_screen_stencil_sampling() {
@@ -180,7 +256,7 @@ mod tests {
                 smudge: None,
             };
             let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
-            let dab = UvStamp { center: Vec2::splat(0.5), radius: 0.41, angle: 0.0, flow: 0.8, hardness: 0.7, seed: 5, source: None };
+            let dab = UvStamp { clip: None, center: Vec2::splat(0.5), radius: 0.41, angle: 0.0, flow: 0.8, hardness: 0.7, seed: 5, source: None };
             let tiles = stroke.append_uv(&[dab]).unwrap();
             let coverage = stroke.read_alpha(&tiles).unwrap();
             let projected = stroke.read_projection(&tiles).unwrap();
@@ -255,28 +331,32 @@ mod tests {
         }
 
         let uv = Arc::new(grid);
-        let input = BrushInput {
-            mesh: mesh.clone(),
-            bvh: Arc::new(Bvh::new(&mesh)),
-            uv: uv.clone(),
-            material: 0,
-            depth: None,
-            settings: BrushSettings::default(),
-            alpha_image: None,
-            stencil: None,
-            limit: None,
-            clone: None,
-            smudge: None,
-        };
-        let mut stroke = gpu.renderer.start_gpu_brush_for_view(&gpu.device, &gpu.queue, input, true).unwrap();
-        let dab = UvStamp { center: Vec2::splat(0.5), radius: 0.4, angle: 0.0, flow: 1.0, hardness: 1.0, seed: 0, source: None };
-        let written = stroke.append_uv(&[dab]).unwrap();
-        let actual = stroke.read_alpha(&written).unwrap();
-        let mut cpu = StrokeCanvas::new(width, height);
-        let shape = Shape::new(BrushAlpha::Round, None, None, BrushSettings::default().alpha_params);
-        rasterize_uv(&mut cpu, &uv, shape, &[dab]);
 
-        assert_coverage_matches(&cpu.alpha, &actual, "UV coverage with holes");
+        // Clip at atlas seams even inside a GPU work tile
+        for clip in [None, Some([0, 0, TILE - 3, height])] {
+            let input = BrushInput {
+                mesh: mesh.clone(),
+                bvh: Arc::new(Bvh::new(&mesh)),
+                uv: uv.clone(),
+                material: 0,
+                depth: None,
+                settings: BrushSettings::default(),
+                alpha_image: None,
+                stencil: None,
+                limit: None,
+                clone: None,
+                smudge: None,
+            };
+            let mut stroke = gpu.renderer.start_gpu_brush_for_view(&gpu.device, &gpu.queue, input, true).unwrap();
+            let dab = UvStamp { clip, center: Vec2::splat(0.5), radius: 0.4, angle: 0.0, flow: 1.0, hardness: 1.0, seed: 0, source: None };
+            let written = stroke.append_uv(&[dab]).unwrap();
+            let actual = stroke.read_alpha(&written).unwrap();
+            let mut cpu = StrokeCanvas::new(width, height);
+            let shape = Shape::new(BrushAlpha::Round, None, None, BrushSettings::default().alpha_params);
+            rasterize_uv(&mut cpu, &uv, shape, &[dab]);
+
+            assert_coverage_matches(&cpu.alpha, &actual, "UV coverage with holes");
+        }
     }
 
     #[test]
@@ -326,7 +406,7 @@ mod tests {
             clone: None,
             smudge: None,
         };
-        let dab = |center: Vec2| UvStamp { center, radius: 0.1, angle: 0.0, flow: 0.9, hardness: 0.8, seed: 0, source: None };
+        let dab = |center: Vec2| UvStamp { clip: None, center, radius: 0.1, angle: 0.0, flow: 0.9, hardness: 0.8, seed: 0, source: None };
         let mut first = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input()).unwrap();
         let first_tiles = first.append_uv(&[dab(Vec2::splat(0.25))]).unwrap();
         let first_map = first.alpha.clone();
@@ -382,7 +462,7 @@ mod tests {
                 releases.fetch_add(1, Ordering::Relaxed);
             }
         }));
-        let dab = UvStamp { center: Vec2::splat(0.5), radius: 0.2, angle: 0.0, flow: 0.5, hardness: 0.7, seed: 0, source: None };
+        let dab = UvStamp { clip: None, center: Vec2::splat(0.5), radius: 0.2, angle: 0.0, flow: 0.5, hardness: 0.7, seed: 0, source: None };
         stroke.failing_scratch_allocations = 1;
 
         let tiles = stroke.append_uv(&[dab]).unwrap();
@@ -425,7 +505,7 @@ mod tests {
                     smudge: None,
                 };
 
-                let uv_dab = UvStamp { center: Vec2::splat(0.48), radius: 0.29, angle: 35.0, flow: 0.8, hardness: 0.6, seed, source: None };
+                let uv_dab = UvStamp { clip: None, center: Vec2::splat(0.48), radius: 0.29, angle: 35.0, flow: 0.8, hardness: 0.6, seed, source: None };
                 let mut cpu = StrokeCanvas::new(size, size);
                 rasterize_uv(&mut cpu, &uv, shape, &[uv_dab]);
                 let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input()).unwrap();
@@ -690,9 +770,9 @@ mod tests {
         assert_eq!(brush_pipeline::library_tip_side(0.5, (8192, 4096), 4096), 4096, "the device's texture side bounds the tip");
     }
 
-    /// A failed start drops the surface covers it allocated: the retry allocates them again
+    /// A failed start drops the surface covers and the mesh buffers it allocated: the retry allocates them again
     #[test]
-    fn a_failed_start_keeps_no_surface_covers() {
+    fn a_failed_start_keeps_no_surface_covers_or_mesh_buffers() {
         let Some(mut gpu) = Headless::for_required_tests() else { return };
         let wall = |shift: f32| [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].map(|(x, y)| Vec3::new(x + shift, y, 0.0));
         let uvs = [(0.1, 0.9), (0.9, 0.9), (0.1, 0.1), (0.9, 0.1)].map(|(u, v)| Vec2::new(u, v));
@@ -725,8 +805,10 @@ mod tests {
         gpu.renderer.fail_next_gpu_attempts(1);
         assert!(gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input()).is_err());
         assert!(!gpu.renderer.has_brush_covers(), "the failed start's covers are dropped");
+        assert!(!gpu.renderer.has_brush_rays(), "the failed start's mesh buffers are dropped");
         gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input()).unwrap();
         assert!(gpu.renderer.has_brush_covers(), "a started brush keeps its covers for the next stroke");
+        assert!(gpu.renderer.has_brush_rays(), "a started brush keeps its mesh buffers for the next stroke");
     }
 
     #[test]
