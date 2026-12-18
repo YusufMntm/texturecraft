@@ -21,6 +21,7 @@ use texturecraft_engine::{
     texel::TileImage,
 };
 use texturecraft_render::gpu_composite::{CompositeProgram, CompositeRegion, GPU_PIPELINES_PENDING, GPU_SURFACE_PENDING};
+use texturecraft_render::renderer::ViewportHeight;
 use texturecraft_render::{BakeVisualization, CageGeometry, Frame, Renderer, wgpu};
 #[cfg(not(target_arch = "wasm32"))]
 use texturecraft_render::{
@@ -33,6 +34,7 @@ use texturecraft_render::gpu_quick_mask::{QuickMaskAlpha, QuickMaskOverlay};
 
 use crate::bake_scene::{BakeSceneLink, CageUpload};
 use crate::i18n::n_;
+use crate::jobs::AppJobs;
 use crate::viewport::MaterialPriority;
 
 mod composite_submission;
@@ -110,6 +112,7 @@ pub type MissingSeamEdges = Vec<Vec<(u32, u32)>>;
 #[derive(Default)]
 pub struct SceneSync {
     pub mesh: Option<(Arc<Mesh>, u64)>,
+    uv_vertices: Option<Vec<[f32; 4]>>,
     mesh_id: u64,
     /// (texels across and down, material) per texture set, the mesh material count and the
     /// viewport texture resolution (display shift).
@@ -585,10 +588,11 @@ pub(crate) fn device_lost_callback(device_lost: Arc<AtomicBool>, wake: egui::Con
     }
 }
 
-/// `activity`: preview work (overviews, shelf warmup, the preview device) starts only while it is clear
+/// `jobs`: the app's job handle, on which bake mode's visualization works out the high poly's reach. `activity`: preview work (overviews, shelf warmup, the preview device) starts only while it is clear
 pub(crate) fn init(
     rs: &egui_wgpu::RenderState,
     ctx: &egui::Context,
+    jobs: &AppJobs,
     activity: Arc<crate::user_activity::UserActivity>,
     device_lost: Arc<AtomicBool>,
 ) -> Result<GpuLink, String> {
@@ -730,7 +734,7 @@ pub(crate) fn init(
         cpu_composite_started: None,
         cpu_padding_pending: false,
         seam_padding_pending: false,
-        bake_scene: BakeSceneLink::default(),
+        bake_scene: BakeSceneLink::new(jobs),
     })
 }
 
@@ -892,11 +896,6 @@ impl GpuLink {
             }
             session.log.performance(line);
         }
-    }
-
-    /// Whether bake mode's visualization is still being worked out off the UI thread
-    pub fn bake_busy(&self) -> bool {
-        self.bake_scene.busy()
     }
 
     fn cpu_sets<'a>(&'a self, session: &'a Session) -> impl Iterator<Item = &'a texturecraft_engine::session::SetCache> {
@@ -1267,6 +1266,7 @@ impl GpuLink {
 
         if self.mesh_id != session.mesh_id {
             out.mesh = Some((session.mesh.clone(), session.mesh_id));
+            out.uv_vertices = session.uv_view_vertices();
             self.mesh_id = session.mesh_id;
             self.aux.clear();
             self.aux_retried.clear();
@@ -1776,7 +1776,7 @@ impl GpuLink {
             }
 
             // Streamed bake maps replace document maps while the bake is visible
-            let preview = session.bake_preview_baked(texture_set);
+            let preview = session.bake_preview_baked(texture_set).filter(|_| session.bake_preview_takes_view());
             let baked = preview.or_else(|| session.doc.baked.get(&texture_set));
             let have = baked.and_then(|baked| baked.maps.get(&map));
             let revision = have.map(|data| Arc::as_ptr(data) as u64).unwrap_or(0);
@@ -1871,6 +1871,8 @@ const MASK_VIEW_BLANK: [u8; 4] = [38, 38, 38, 255];
 /// Paint callback for one view.
 pub struct ViewCallback {
     pub frame: Frame,
+    /// Height settings in project texture-set order for a scene frame.
+    pub set_heights: Vec<ViewportHeight>,
     /// Scene changes, applied by the first view drawn this frame.
     pub sync: Mutex<Option<SceneSync>>,
     pub rect: egui::Rect,
@@ -1939,7 +1941,7 @@ impl CallbackTrait for ViewCallback {
         let mut composite_waiting = false;
         if let Some(mut sync) = sync {
             if let Some((mesh, id)) = &sync.mesh {
-                gpu.renderer.set_mesh(device, queue, mesh, *id);
+                gpu.renderer.set_mesh_with_uv_view(device, queue, mesh, *id, sync.uv_vertices.as_deref());
             }
             #[cfg(not(target_arch = "wasm32"))]
             let apply_started = gpu.diagnostics.as_ref().map(|_| crate::now_ms());
@@ -2058,16 +2060,16 @@ impl CallbackTrait for ViewCallback {
 
         // Also installs (or rejects) full-size textures WebGPU answered for since last frame
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(diagnostics) = &gpu.diagnostics {
-            let started = crate::now_ms();
-            let draw = gpu.renderer.submit_view(device, queue, &self.frame);
+        let draw_timing = gpu.diagnostics.as_ref().map(|diagnostics| (diagnostics, crate::now_ms()));
+        let draw = gpu.renderer.submit_view_with_heights(device, queue, &self.frame, &self.set_heights);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((diagnostics, started)) = draw_timing {
             let (bytes, _) = gpu.renderer.material_cache_diagnostics();
             diagnostics.lock().unwrap_or_else(PoisonError::into_inner).record_draw(draw, crate::now_ms() - started, bytes);
-        } else {
-            gpu.renderer.submit_view(device, queue, &self.frame);
         }
         #[cfg(target_arch = "wasm32")]
-        gpu.renderer.submit_view(device, queue, &self.frame);
+        let _ = draw;
+
         gpu.report_cache_usage();
         let failed = gpu.renderer.take_memory_failures();
         if !failed.is_empty() {
@@ -2163,13 +2165,15 @@ pub(crate) mod tests {
         assert!(!dx12_composite_allowed(None, None));
     }
 
-    /// The status text names the refusal (here Direct3D 12) instead of the generic "unavailable" sentence.
+    /// The status text names the refusal (here Direct3D 12) and its remedy instead of the generic reason.
     #[test]
     fn the_status_names_why_the_gpu_compositor_is_off() {
         let mut gpu = link();
-        assert_eq!(gpu.gpu_composite_reason(false), "GPU compositing is unavailable on this device.");
+        let generic = gpu.gpu_composite_reason(false);
         gpu.composite_refusal = gpu_composite_refusal(wgpu::Backend::Dx12, wgpu::DeviceType::DiscreteGpu, false);
-        assert!(gpu.gpu_composite_reason(false).contains("WGPU_DX12_COMPILER=Dxc"));
+        let refused = gpu.gpu_composite_reason(false);
+        assert_ne!(refused, generic, "a refusal replaces the generic reason");
+        assert!(refused.contains("WGPU_DX12_COMPILER=Dxc"), "the refusal names its override: {refused}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2410,7 +2414,7 @@ pub(crate) mod tests {
             cpu_composite_started: None,
             cpu_padding_pending: false,
             seam_padding_pending: false,
-            bake_scene: BakeSceneLink::default(),
+            bake_scene: BakeSceneLink::new(&AppJobs::new(craft::host::default_jobs(), craft::host::Wake::none())),
         }
     }
 
@@ -2687,8 +2691,11 @@ pub(crate) mod tests {
         let all = texturecraft_engine::compose::all_tiles(1024, 1024);
         let mut gpu = link();
 
-        // The zoomed square spans four by four tiles at the lower right of the atlas
-        let bounds = crate::viewport::visible_uv_bounds([512, 512], (1024, 1024), 4.0 / 0.92, [-3.0, 3.0], 0.0);
+        // The zoomed square spans four by four tiles at the lower right of the atlas: 64-texel tiles 12..16 are texels 768..1024, a 512 pt pane at 2 pt per texel centred on texel 896
+        // Fit zoom 1 puts the atlas's 1024 texels across 0.92 of the pane, so 2 pt per texel is 4 / 0.92 fit units
+        let saved = crate::uv_view::SavedUvView { center: [896.0, 896.0], zoom: 4.0 / 0.92, rotation: 0.0, frame_request: false };
+        let view = saved.into_view(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(512.0, 512.0)), (1024, 1024));
+        let bounds = crate::uv_view::uv_visible_bounds(&view, (1024, 1024));
         let out = gpu.sync_view(&mut s, None, None, 0, FRAME_BUDGET_MS, Some(bounds));
         let coords: BTreeSet<_> = out.tiles.iter().map(|t| (t.2, t.3)).collect();
         for x in 12..16 {
@@ -2720,7 +2727,7 @@ pub(crate) mod tests {
             visible: vec![true],
             overlay: Vec::new(),
         };
-        drop(ViewCallback { frame, sync: Mutex::new(Some(out)), rect: egui::Rect::ZERO, lost: gpu.lost.clone() });
+        drop(ViewCallback { frame, set_heights: Vec::new(), sync: Mutex::new(Some(out)), rect: egui::Rect::ZERO, lost: gpu.lost.clone() });
         let replay = gpu.sync(&mut s, None, None, 0, FRAME_BUDGET_MS);
         assert_eq!(replay.tiles.first().map(|t| (t.2, t.3)), Some((15, 15)), "a dropped callback must preserve the dab's priority");
         #[cfg(not(target_arch = "wasm32"))]
@@ -4800,7 +4807,7 @@ pub(crate) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_failed_released_stroke_announces_its_error() {
-        use egui_kittest::kittest::{NodeT as _, Queryable as _};
+        use egui_kittest::kittest::NodeT as _;
 
         let Some(gpu) = Headless::for_required_tests() else { return };
         let session = Session::new_project("Readback failure", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
@@ -4815,12 +4822,23 @@ pub(crate) mod tests {
         app.paint_release = release;
 
         worker.send(Err("test readback failure".into())).unwrap();
-        harness.run_steps(2);
+        // The window's status node says a posted notice once and keeps the text only a moment: listen frame by frame
+        let mut heard: Vec<String> = Vec::new();
+        for _ in 0..10 {
+            harness.step();
+            heard.extend(harness.root().children_recursive().filter_map(|node| {
+                let live = node.accesskit_node().live();
+                (live != egui::accesskit::Live::Off).then(|| node.accesskit_node().label().map(|label| label.replace('\u{200b}', ""))).flatten()
+            }));
+        }
 
         assert!(!harness.state().session.stroke_active());
-        let toast = harness.state().toasts.iter().find(|toast| toast.error && toast.text.contains("test readback failure")).unwrap();
-
-        assert!(harness.get_all_by_label(&toast.text).any(|node| node.accesskit_node().live() == egui::accesskit::Live::Polite));
+        let shown = harness.state().notices.shown();
+        let toast =
+            shown.iter().find(|notice| notice.error && notice.text.contains("test readback failure")).expect("the failure is posted as an error notice");
+        // The framework's notice center announces an error notice assertively, through the window's status node
+        let announced = heard.iter().any(|said| said.contains(&toast.text));
+        assert!(announced, "the failed stroke's error is announced in a live region away from focus");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
